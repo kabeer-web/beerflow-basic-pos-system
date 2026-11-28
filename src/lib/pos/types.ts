@@ -36,6 +36,16 @@ export interface Settings {
   taxEnabled: boolean;
   taxBps: number;
   blockNegativeStock: boolean;
+  /** Cashiers may cancel a bill only when this is on (otherwise the owner must approve). */
+  cashierCanCancel: boolean;
+  /** Largest discount (percent of the subtotal) a cashier can give without the owner approving. */
+  cashierMaxDiscountPercent: number;
+  /**
+   * When true (default for new installs), checkout rejects inventory-tracked
+   * products that have no complete recipe / linked stock. Existing tills keep
+   * false until the owner enables it after fixing the menu.
+   */
+  requireCompleteRecipes?: boolean;
   paymentMethods: PayMethodSetting[];
   expenseCategories: string[];
   openingCashPaisa: number;
@@ -105,6 +115,25 @@ export interface ModifierGroup {
   sort: number;
 }
 
+/**
+ * Independent sellable variant (size / SKU) of a product.
+ * Recipes and prices bind to variant.id — not to the display name — so renaming
+ * "Large" cannot orphan or overwrite Small/Medium/XL.
+ */
+export interface ProductVariant {
+  id: string;
+  productId: string;
+  name: string;
+  sku: string;
+  pricePaisa: number;
+  costPricePaisa: number | null;
+  /** recipe = must have recipe; finished = linked/finished stock; none = no inventory */
+  trackMode: "recipe" | "finished" | "none";
+  linkedStockId?: string | null;
+  sort: number;
+  active: boolean;
+}
+
 export interface Product {
   id: string;
   name: string;
@@ -115,8 +144,13 @@ export interface Product {
   imageId: string | null;
   basePricePaisa: number;
   costPricePaisa: number | null;
-  /** Legacy size list – still fully supported */
+  /** Legacy size list – still fully supported; mirrored into variants[] on migrate */
   sizes: NamedPrice[];
+  /**
+   * First-class variants (preferred). When present and non-empty, pricing and
+   * recipes prefer variant ids over size names.
+   */
+  variants?: ProductVariant[];
   /** Legacy flavour list – still fully supported */
   flavours: NamedPrice[];
   halfAndHalf: boolean;
@@ -136,6 +170,17 @@ export interface Product {
   prepNotes?: string;
   /** Whether finished-goods stock is tracked (in addition to recipe ingredients) */
   trackFinishedStock?: boolean;
+  /**
+   * Default inventory policy when variants do not override:
+   * recipe | finished | none. Undefined = legacy auto behaviour.
+   */
+  trackMode?: "recipe" | "finished" | "none";
+  /**
+   * Link to a unified stock item (Ingredient / direct-sale variant).
+   * When set, a completed sale deducts this exact stock row (e.g. 7UP 1.5L).
+   * Size-level links via NamedPrice.ingredientId take priority when a size is chosen.
+   */
+  linkedStockId?: string | null;
 }
 
 export interface DealSlot {
@@ -226,6 +271,8 @@ export interface ModifierSelection {
 
 export interface LineConfig {
   sizeName?: string;
+  /** Preferred stable id of ProductVariant when available */
+  variantId?: string;
   flavours?: string[];
   addonIds?: string[];
   picks?: LinePick[];
@@ -269,6 +316,24 @@ export interface OrderLine {
   notes: string;
   detail: string;
   config: LineConfig;
+  /** Qty already voided/refunded from this line (completed orders). */
+  voidedQty?: number;
+  /**
+   * Stock consumed by THIS line at sale time (signed, stock units, whole line qty).
+   * Refunds restore from this snapshot, never from the current recipe.
+   */
+  consumption?: ConsumptionSnapshot[];
+  /** Recipe ids + versions used when the sale was made. */
+  recipeRefs?: { recipeId: string; version: number }[];
+}
+
+export interface ConsumptionSnapshot {
+  ingredientId: string | null;
+  productId: string | null;
+  /** Negative = stock taken out. */
+  qty: number;
+  unitCostPaisa: number;
+  totalCostPaisa: number;
 }
 
 export interface Tender {
@@ -276,13 +341,20 @@ export interface Tender {
   method: PayMethod;
   amountPaisa: number;
   at: string;
+  /** Optional note (e.g. partial line void) */
+  note?: string;
 }
 
 export interface Order {
   id: string;
   number: string;
   createdAt: string;
-  status: "completed" | "cancelled";
+  /**
+   * open = parked table/ticket (no stock deducted, not counted in sales)
+   * completed = settled (stock deducted)
+   * cancelled = voided (stock restored if it had been completed)
+   */
+  status: "open" | "completed" | "cancelled";
   channel: Channel;
   tableNo: string;
   customerId: string | null;
@@ -307,6 +379,8 @@ export interface Order {
   idempotencyKey: string;
   cancelReason: string;
   cancelledAt: string | null;
+  updatedAt?: string | null;
+  settledAt?: string | null;
 }
 
 export interface Expense {
@@ -347,16 +421,34 @@ export type IngredientCategory =
   | "prepared"
   | "other";
 
+/**
+ * Unified stock item used for both raw ingredients (consumed by recipes)
+ * and direct-sale finished goods (e.g. bottled drinks with brand + size variants).
+ *
+ * Variants: set parentId to the parent item id. Each variant keeps its own
+ * independent stockQty, avgCostPaisa, sellingPricePaisa and minQty.
+ */
 export interface Ingredient {
   id: string;
   name: string;
-  /** Stock / recipe unit (g, kg, ml, litre, pcs, dozen …) */
+  /** Stock / recipe unit (g, kg, ml, litre, pcs, dozen, bottle, can, packet, box …) */
   unit: string;
   /** Purchase unit (may differ from stock unit) */
   purchaseUnit?: string;
   /** How many stock-units equal one purchase-unit (e.g. 1000 for kg→g) */
   conversionFactor?: number;
-  kind: "ingredient" | "packaging" | "prepared";
+  /**
+   * For pack units (packet/box/bag): how many count-base pieces equal one pack.
+   * Required before pack↔pcs conversion is allowed. Never assumed.
+   */
+  packagingFactor?: number | null;
+  /**
+   * Multi-level packing rules, e.g. 1 carton = 12 bottle and 1 bottle = 1500 ml.
+   * Used to convert purchase / recipe units into the stock unit. Validated on save.
+   */
+  packRules?: { unit: string; contains: number; containsUnit: string }[];
+  /** ingredient = raw material; packaging; prepared = made in-house; direct = sold as-is from POS */
+  kind: "ingredient" | "packaging" | "prepared" | "direct";
   category?: IngredientCategory | string;
   stockQty: number;
   avgCostPaisa: number;
@@ -367,11 +459,29 @@ export interface Ingredient {
   notes?: string;
   /** If this is a prepared item, the recipe that produces it */
   productionRecipeId?: string | null;
+  /** Parent stock item id when this row is a brand/size variant */
+  parentId?: string | null;
+  /** Brand name (e.g. 7UP, Pepsi). Free-form. */
+  brand?: string;
+  /** Size / variant label (e.g. 250ml, 1.5L, Large) */
+  sizeLabel?: string;
+  /** Optional selling price in paisa (mainly for direct-sale items) */
+  sellingPricePaisa?: number | null;
+  /** Optional supplier name or party reference */
+  supplier?: string;
+  /** Optional barcode / SKU alternative */
+  barcode?: string;
+  /** Optional expiry date (YYYY-MM-DD) */
+  expiryDate?: string | null;
 }
 
 export interface RecipeLine {
   ingredientId: string;
+  /** Quantity in the ingredient's STOCK unit (always normalised on save). */
   qty: number;
+  /** What the user typed, kept for display, e.g. 0.25 kg → qty 250 (g). */
+  entryQty?: number;
+  entryUnit?: string;
   /** Optional note for this line (e.g. "base dough only") */
   note?: string;
 }
@@ -390,7 +500,10 @@ export interface Recipe {
   id: string;
   productId: string | null;
   dealId: string | null;
+  /** Legacy: matched by size display name. Prefer variantId. */
   sizeName: string | null;
+  /** Stable ProductVariant.id — preferred over sizeName */
+  variantId?: string | null;
   /** Flavour this recipe belongs to (null = base / any) */
   flavourName?: string | null;
   /** Optional modifier option IDs that must all be selected for this recipe to apply */
@@ -403,6 +516,8 @@ export interface Recipe {
    * Used for modifier-driven ingredient changes.
    */
   isAdjustment?: boolean;
+  /** Incremented on each save; historical COGS still uses order.cogsPaisa snapshot */
+  version?: number;
 }
 
 export interface StockMovement {
@@ -410,8 +525,30 @@ export interface StockMovement {
   at: string;
   ingredientId: string | null;
   productId: string | null;
-  type: "purchase" | "sale" | "wastage" | "adjustment" | "reversal" | "out" | "production";
+  type:
+    | "purchase"
+    | "sale"
+    | "wastage"
+    | "adjustment"
+    | "reversal"
+    | "out"
+    | "production"
+    | "opening"
+    | "purchase_return";
+  /** Signed quantity in the ingredient's stock (base) unit. */
   qty: number;
+  /** Id of the original movement this one reverses (sale reversals). */
+  reversalOf?: string | null;
+  /** Order line this movement belongs to, when it came from a sale / void. */
+  lineId?: string | null;
+  /** Stock balance of the item immediately after this movement. */
+  balanceAfter?: number | null;
+  /** Stock balance of the item immediately before this movement. */
+  balanceBefore?: number | null;
+  /** Operator who caused the movement. */
+  actor?: string;
+  /** Supplier invoice / purchase reference. */
+  reference?: string;
   unitCostPaisa: number;
   totalCostPaisa: number;
   method: PayMethod | "credit" | "none";
@@ -443,8 +580,17 @@ export interface AuditEvent {
   id: string;
   at: string;
   actor: string;
+  /** Human-readable action label, e.g. "Stock Deducted Automatically" */
   action: string;
   detail: string;
+  /** Optional structured fields for richer Activity History */
+  role?: Role;
+  itemName?: string;
+  previousValue?: string;
+  newValue?: string;
+  quantityChanged?: string;
+  orderId?: string | null;
+  reason?: string;
 }
 
 /** One business day that has been formally closed. Does not delete any data. */
@@ -481,7 +627,14 @@ export interface ClosedDay {
 }
 
 export interface AppState {
-  meta: { version: 2; nextOrder: number; createdAt: string };
+  meta: {
+    /** 2 = legacy; 3+ = variants mirrored; 4+ = recipes linked to variantId where possible */
+    version: number;
+    nextOrder: number;
+    createdAt: string;
+    recoveryHash?: string;
+    recoveryAt?: string;
+  };
   settings: Settings;
   staff: StaffUser[];
   categories: Category[];

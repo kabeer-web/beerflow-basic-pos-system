@@ -155,9 +155,11 @@ export async function exportBackup(): Promise<BackupFile> {
 function isState(value: unknown): value is AppState {
   if (!value || typeof value !== "object") return false;
   const state = value as AppState;
-  const ver = state.meta?.version;
+  const ver = state.meta?.version as number | undefined;
   return (
-    (ver === 1 || ver === 2) &&
+    typeof ver === "number" &&
+    ver >= 1 &&
+    ver <= 10 &&
     Array.isArray(state.orders) &&
     Array.isArray(state.products) &&
     Array.isArray(state.deals) &&
@@ -171,6 +173,11 @@ function isState(value: unknown): value is AppState {
 /** Fill fields added after older backups so the app never crashes on missing keys. */
 export function normalizeState(state: AppState): AppState {
   if (!Array.isArray(state.closedDays)) state.closedDays = [];
+  // Older tills had no cashier limits. Keep their behaviour exactly as it was (owner can tighten in Settings).
+  if (state.settings) {
+    if (typeof state.settings.cashierCanCancel !== "boolean") state.settings.cashierCanCancel = true;
+    if (typeof state.settings.cashierMaxDiscountPercent !== "number") state.settings.cashierMaxDiscountPercent = 100;
+  }
   if (state.cart && typeof state.cart.deliveryChargePaisa !== "number") {
     state.cart.deliveryChargePaisa = 0;
   }
@@ -184,9 +191,42 @@ export function normalizeState(state: AppState): AppState {
       (party as { active: boolean }).active = true;
     }
   }
+  if (state.settings && typeof state.settings.requireCompleteRecipes !== "boolean") {
+    // Existing tills: do not block sales until the owner enables the gate.
+    state.settings.requireCompleteRecipes = false;
+  }
   for (const product of state.products ?? []) {
     if (!Array.isArray((product as { modifierGroups?: unknown }).modifierGroups)) {
       (product as { modifierGroups: unknown[] }).modifierGroups = [];
+    }
+    // Mirror legacy sizes[] into first-class variants[] (stable id = size.id).
+    const sizes =
+      (
+        product as {
+          sizes?: { id: string; name: string; pricePaisa: number; ingredientId?: string | null }[];
+        }
+      ).sizes ?? [];
+    if (!Array.isArray((product as { variants?: unknown }).variants)) {
+      (product as { variants: unknown[] }).variants = [];
+    }
+    const variants = (product as { variants: { id: string; name: string }[] }).variants;
+    if (sizes.length > 0 && variants.length === 0) {
+      (product as { variants: unknown[] }).variants = sizes.map((size, index) => ({
+        id: size.id || `var-${(product as { id: string }).id}-${index}`,
+        productId: (product as { id: string }).id,
+        name: size.name,
+        sku: `${(product as { sku?: string }).sku || "IT"}-${String(size.name)
+          .toUpperCase()
+          .replace(/\s+/g, "")
+          .slice(0, 8) || index}`,
+        pricePaisa: size.pricePaisa,
+        costPricePaisa: (product as { costPricePaisa?: number | null }).costPricePaisa ?? null,
+        trackMode: (product as { trackMode?: string }).trackMode ?? "recipe",
+        linkedStockId:
+          size.ingredientId ?? (product as { linkedStockId?: string | null }).linkedStockId ?? null,
+        sort: index,
+        active: true,
+      }));
     }
   }
   for (const ing of state.ingredients ?? []) {
@@ -204,12 +244,23 @@ export function normalizeState(state: AppState): AppState {
     if ((recipe as { isAdjustment?: unknown }).isAdjustment === undefined) {
       (recipe as { isAdjustment: boolean }).isAdjustment = false;
     }
+    // Link sizeName → variantId when product variants exist
+    if (!(recipe as { variantId?: string | null }).variantId && recipe.productId && recipe.sizeName) {
+      const product = state.products?.find((p) => p.id === recipe.productId) as
+        | { variants?: { id: string; name: string }[] }
+        | undefined;
+      const match = product?.variants?.find((v) => v.name === recipe.sizeName);
+      if (match) (recipe as { variantId: string }).variantId = match.id;
+    }
+    if (typeof (recipe as { version?: number }).version !== "number") {
+      (recipe as { version: number }).version = 1;
+    }
   }
   if (!Array.isArray((state as { productionBatches?: unknown }).productionBatches)) {
     (state as { productionBatches: unknown[] }).productionBatches = [];
   }
-  if (state.meta && (state.meta as { version: number }).version < 2) {
-    (state.meta as { version: number }).version = 2;
+  if (state.meta && (state.meta as { version: number }).version < 4) {
+    (state.meta as { version: number }).version = 4;
   }
   return state;
 }
@@ -248,6 +299,21 @@ export interface InstallSetup {
   ownerUsername: string;
   ownerPassword: string;
   cashierPassword: string;
+}
+
+/**
+ * Ask the browser not to evict the till's data when the disk is under pressure.
+ * Without this, Chrome may silently delete IndexedDB for a site it considers "best effort".
+ * Returns true when storage is (now) persistent; false/unknown is not an error.
+ */
+export async function requestPersistentStorage(): Promise<boolean> {
+  try {
+    if (typeof navigator === "undefined" || !navigator.storage?.persist) return false;
+    if (await navigator.storage.persisted()) return true;
+    return await navigator.storage.persist();
+  } catch {
+    return false;
+  }
 }
 
 /** True when this browser already holds a till, without creating one. */

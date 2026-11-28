@@ -1,11 +1,14 @@
-import { useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useState } from "react";
+import { toast } from "sonner";
 import { formatPkr, formatUnitCost, formatWhen, localDate, parseQty, rupeesToPaisa } from "@/lib/pos/money";
 import { convertToIngredientUnit, customerStats, partyBalance, summarize } from "@/lib/pos/logic";
+import { formatIngredientStock, ingredientLabel } from "@/lib/pos/stock-display";
+import { foodCostReport, ingredientLedgerReport, productConsumptionReport } from "@/lib/pos/stock-report";
+import { dimensionOf, validatePackRules } from "@/lib/pos/units";
 import { usePos } from "@/lib/pos/store";
-import { readInstall, useLifecycle } from "@/lib/pos/lifecycle";
+import { useLifecycle } from "@/lib/pos/lifecycle";
 import type { Customer, Expense, Ingredient, LedgerEntry, Party, PayMethod, Recipe } from "@/lib/pos/types";
 import { act, BeerflowMark, Button, controlClass, Empty, Field, Modal, Stat } from "@/components/pos/ui";
-import { STARTER_LOGINS } from "@/lib/pos/seed";
 
 export function InventoryScreen() {
   const pos = usePos();
@@ -13,67 +16,264 @@ export function InventoryScreen() {
   const [ingredient, setIngredient] = useState<Ingredient | null>(null);
   const [moveOpen, setMoveOpen] = useState(false);
   const [recipeOpen, setRecipeOpen] = useState(false);
-  const value = state.ingredients.reduce((sum, item) => sum + Math.round(Math.max(0, item.stockQty) * item.avgCostPaisa), 0);
+  const [search, setSearch] = useState("");
+  const [filterKind, setFilterKind] = useState<"all" | "ingredient" | "direct" | "packaging" | "prepared" | "low">("all");
+  const [showHistory, setShowHistory] = useState(false);
+
+  const activeItems = state.ingredients.filter((item) => item.active);
+  const value = activeItems.reduce((sum, item) => sum + Math.round(Math.max(0, item.stockQty) * item.avgCostPaisa), 0);
+  const lowItems = activeItems.filter((item) => item.minQty > 0 && item.stockQty <= item.minQty);
+  const outItems = activeItems.filter((item) => item.stockQty <= 0);
+  const totalPurchased = state.stockMovements.filter((m) => m.type === "purchase").reduce((s, m) => s + Math.abs(m.qty), 0);
+  // Net consumption = sale deductions minus their reversals (a cancelled sale is not usage).
+  const totalConsumed = state.stockMovements.filter((m) => m.type === "sale" || m.type === "reversal").reduce((s, m) => s - m.qty, 0);
+  const totalWasted = state.stockMovements.filter((m) => m.type === "wastage").reduce((s, m) => s + Math.abs(m.qty), 0);
+
+  const q = search.trim().toLowerCase();
+  const filtered = activeItems.filter((item) => {
+    if (filterKind === "low" && !(item.minQty > 0 && item.stockQty <= item.minQty)) return false;
+    if (filterKind !== "all" && filterKind !== "low" && item.kind !== filterKind) return false;
+    if (!q) return true;
+    const hay = [item.name, item.brand, item.sizeLabel, item.category, item.sku, item.barcode, item.supplier].filter(Boolean).join(" ").toLowerCase();
+    return hay.includes(q);
+  });
+
+  // Group: parents first, then their variants indented
+  const parents = filtered.filter((item) => !item.parentId);
+  const variantsOf = (parentId: string) => filtered.filter((item) => item.parentId === parentId);
+
+  function displayName(item: Ingredient) {
+    return ingredientLabel(item);
+  }
+
   return (
     <div className="grid gap-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <p className="max-w-xl text-sm text-muted">Stock value uses weighted average cost. Sales deduct a recipe once. A deal with its own recipe does not also deduct the items inside it. Items without a recipe are manual.</p>
-        <div className="flex gap-2">
-          <Button variant="outline" onClick={() => setIngredient({ id: "", name: "", unit: "g", kind: "ingredient", stockQty: 0, avgCostPaisa: 0, minQty: 0, active: true })}>Add ingredient</Button>
+        <div>
+          <h2 className="font-display text-2xl">Ingredients & Stock</h2>
+          <p className="max-w-xl text-sm text-muted">One place for raw ingredients and direct-sale items (drinks, packaged goods). Stock value uses weighted average purchase cost. Sales deduct recipes automatically.</p>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <Button variant="outline" onClick={() => setIngredient({ id: "", name: "", unit: "g", kind: "ingredient", stockQty: 0, avgCostPaisa: 0, minQty: 0, active: true })}>Add stock item</Button>
           <Button variant="outline" onClick={() => setMoveOpen(true)}>Stock movement</Button>
-          <Button onClick={() => setRecipeOpen(true)}>Recipe</Button>
+          <Button variant="outline" onClick={() => setRecipeOpen(true)}>Recipe</Button>
+          <Button variant="outline" onClick={() => setShowHistory((v) => !v)}>{showHistory ? "Hide history" : "Activity History"}</Button>
         </div>
       </div>
-      <Stat label="Ingredient stock value" value={formatPkr(value)} note="Finished items use their cost price in the profit estimate, not this card." />
-      {(() => {
-        const low = state.ingredients.filter((item) => item.active && item.minQty > 0 && item.stockQty <= item.minQty);
-        if (!low.length) return null;
-        return (
-          <div className="rounded-2xl border border-amber-500/40 bg-amber-500/10 p-4 text-sm">
-            <p className="font-semibold text-amber-200">Low stock</p>
-            <ul className="mt-2 grid gap-1">
-              {low.map((item) => (
-                <li key={item.id}>{item.name}: {item.stockQty} {item.unit} (min {item.minQty})</li>
-              ))}
-            </ul>
-          </div>
-        );
-      })()}
-      <div className="overflow-auto rounded-2xl border border-border">
-        <table className="w-full min-w-[40rem] text-left text-sm">
-          <thead className="bg-surface text-muted"><tr><th className="p-3">Ingredient</th><th className="p-3">Current Stock</th><th className="p-3">Avg cost</th><th className="p-3">Min stock</th><th className="p-3"></th></tr></thead>
-          <tbody>
-            {state.ingredients.filter((item) => item.active).map((item) => (
-              <tr key={item.id} className="border-t border-border">
-                <td className="p-3 font-semibold">{item.name}<span className="block text-xs text-muted">{item.kind}</span></td>
-                <td className="p-3">{item.stockQty} {item.unit}</td>
-                <td className="p-3">{formatUnitCost(item.avgCostPaisa)}</td>
-                <td className="p-3">{item.minQty || "—"}</td>
-                <td className="p-3">
-                  <div className="flex gap-1">
-                    <Button variant="ghost" onClick={() => setIngredient(item)}>Edit</Button>
-                    <Button variant="ghost" onClick={() => {
-                      const hasHistory = state.stockMovements.some((move) => move.ingredientId === item.id);
-                      const ask = hasHistory
-                        ? `${item.name} has stock history, so it will be hidden (history is kept). Continue?`
-                        : `Delete ${item.name}? It will also be removed from any recipe.`;
-                      if (!window.confirm(ask)) return;
-                      void act(() => pos.removeIngredient(item.id), hasHistory ? "Ingredient hidden" : "Ingredient deleted");
-                    }}>Delete</Button>
-                  </div>
-                </td>
-              </tr>
+
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <Stat label="Stock value (cost)" value={formatPkr(value)} note="Weighted average purchase cost" />
+        <Stat label="Active items" value={String(activeItems.length)} note={`${lowItems.length} low · ${outItems.length} out`} />
+        <Stat label="Consumed (all time)" value={String(Math.round(totalConsumed))} note="Recipe + direct sales" />
+        <Stat label="Wasted" value={String(Math.round(totalWasted))} note={`Purchased: ${Math.round(totalPurchased)}`} />
+      </div>
+
+      {lowItems.length > 0 && (
+        <div className="rounded-2xl border border-amber-500/40 bg-amber-500/10 p-4 text-sm">
+          <p className="font-semibold text-amber-200">Low stock ({lowItems.length})</p>
+          <ul className="mt-2 grid gap-1 sm:grid-cols-2">
+            {lowItems.slice(0, 12).map((item) => (
+              <li key={item.id}>{displayName(item)}: {formatIngredientStock(item)} (min {formatIngredientStock(item, item.minQty)})</li>
             ))}
+          </ul>
+        </div>
+      )}
+
+      <div className="flex flex-wrap items-center gap-2">
+        <input
+          className={controlClass + " max-w-xs"}
+          placeholder="Search name, brand, size, SKU…"
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+        />
+        <select className={controlClass + " max-w-[10rem]"} value={filterKind} onChange={(e) => setFilterKind(e.target.value as typeof filterKind)}>
+          <option value="all">All types</option>
+          <option value="ingredient">Ingredients</option>
+          <option value="direct">Direct sale</option>
+          <option value="packaging">Packaging</option>
+          <option value="prepared">Prepared</option>
+          <option value="low">Low stock only</option>
+        </select>
+      </div>
+
+      <div className="overflow-auto rounded-2xl border border-border">
+        <table className="w-full min-w-[48rem] text-left text-sm">
+          <thead className="bg-surface text-muted">
+            <tr>
+              <th className="p-3">Item</th>
+              <th className="p-3">Type</th>
+              <th className="p-3">Current</th>
+              <th className="p-3">Avg cost</th>
+              <th className="p-3">Min</th>
+              <th className="p-3"></th>
+            </tr>
+          </thead>
+          <tbody>
+            {parents.length === 0 && (
+              <tr><td colSpan={6} className="p-6 text-center text-muted">No stock items match. Add an ingredient or direct-sale item.</td></tr>
+            )}
+            {parents.map((item) => {
+              const kids = variantsOf(item.id);
+              return (
+                <Fragment key={item.id}>
+                  <tr className="border-t border-border">
+                    <td className="p-3 font-semibold">
+                      {displayName(item)}
+                      {item.supplier && <span className="block text-xs text-muted">Supplier: {item.supplier}</span>}
+                    </td>
+                    <td className="p-3 text-muted">{item.kind}{item.brand ? ` · ${item.brand}` : ""}</td>
+                    <td className="p-3">{formatIngredientStock(item)}</td>
+                    <td className="p-3">{formatUnitCost(item.avgCostPaisa)}</td>
+                    <td className="p-3">{item.minQty || "—"}</td>
+                    <td className="p-3">
+                      <div className="flex flex-wrap gap-1">
+                        <Button variant="ghost" onClick={() => setIngredient(item)}>Edit</Button>
+                        <Button variant="ghost" onClick={() => setIngredient({
+                          id: "", name: item.name, unit: item.unit, kind: item.kind || "direct",
+                          stockQty: 0, avgCostPaisa: 0, minQty: 0, active: true,
+                          parentId: item.id, brand: item.brand || item.name, sizeLabel: "",
+                        })}>+ Variant</Button>
+                        <Button variant="ghost" onClick={() => {
+                          const hasHistory = state.stockMovements.some((move) => move.ingredientId === item.id);
+                          const ask = hasHistory
+                            ? `${displayName(item)} has stock history, so it will be hidden (history is kept). Continue?`
+                            : `Delete ${displayName(item)}? It will also be removed from any recipe.`;
+                          if (!window.confirm(ask)) return;
+                          void act(() => pos.removeIngredient(item.id), hasHistory ? "Item archived" : "Item deleted");
+                        }}>Delete</Button>
+                      </div>
+                    </td>
+                  </tr>
+                  {kids.map((child) => (
+                    <tr key={child.id} className="border-t border-border/60 bg-surface/40">
+                      <td className="p-3 pl-8">
+                        <span className="text-muted">↳ </span>
+                        <span className="font-medium">{child.sizeLabel || child.name}</span>
+                        {child.brand && <span className="text-xs text-muted"> · {child.brand}</span>}
+                      </td>
+                      <td className="p-3 text-muted">variant</td>
+                      <td className="p-3">{formatIngredientStock(child)}</td>
+                      <td className="p-3">{formatUnitCost(child.avgCostPaisa)}</td>
+                      <td className="p-3">{child.minQty || "—"}</td>
+                      <td className="p-3">
+                        <div className="flex gap-1">
+                          <Button variant="ghost" onClick={() => setIngredient(child)}>Edit</Button>
+                          <Button variant="ghost" onClick={() => {
+                            if (!window.confirm(`Delete variant ${displayName(child)}?`)) return;
+                            void act(() => pos.removeIngredient(child.id), "Variant removed");
+                          }}>Delete</Button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </Fragment>
+              );
+            })}
           </tbody>
         </table>
       </div>
-      <section>
-        <h2 className="font-display text-2xl">Movements</h2>
+
+      {showHistory && (
+        <section className="rounded-2xl border border-border p-4">
+          <h2 className="font-display text-2xl">Activity History</h2>
+          <p className="mt-1 text-sm text-muted">Every stock change, sale deduction, and important action. Not editable by cashiers.</p>
+          {state.audit.length === 0 ? (
+            <p className="mt-3 text-sm text-muted">No activity recorded yet.</p>
+          ) : (
+            <ul className="mt-3 max-h-96 space-y-2 overflow-auto">
+              {state.audit.slice(0, 100).map((ev) => (
+                <li key={ev.id} className="rounded-xl bg-surface px-3 py-2 text-sm">
+                  <div className="flex flex-wrap items-baseline justify-between gap-2">
+                    <span className="font-medium">{ev.action}</span>
+                    <span className="text-xs text-muted">{formatWhen(ev.at)}</span>
+                  </div>
+                  <p className="text-muted">{ev.detail}</p>
+                  <p className="text-xs text-muted">
+                    {ev.actor}
+                    {ev.itemName ? ` · ${ev.itemName}` : ""}
+                    {ev.quantityChanged ? ` · ${ev.quantityChanged}` : ""}
+                    {ev.orderId ? ` · Order ${ev.orderId}` : ""}
+                    {ev.reason ? ` · ${ev.reason}` : ""}
+                  </p>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      )}
+      <section className="rounded-2xl border border-border p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="font-display text-2xl">Stock reports</h2>
+          <div className="flex flex-wrap gap-2">
+            <Button variant="outline" onClick={() => {
+              const headers = ["Item", "Brand", "Size", "Kind", "Category", "Unit", "On hand", "Avg cost (paisa)", "Value (paisa)", "Min"];
+              const rows = activeItems.map((item) => {
+                const label = ingredientLabel(item);
+                const val = Math.round(Math.max(0, item.stockQty) * item.avgCostPaisa);
+                return [label, item.brand || "", item.sizeLabel || "", item.kind, String(item.category || ""), item.unit, String(item.stockQty), String(item.avgCostPaisa), String(val), String(item.minQty)];
+              });
+              downloadCsv(`stock-valuation-${localDate()}.csv`, headers, rows);
+            }}>Export valuation CSV</Button>
+            <Button variant="outline" onClick={() => {
+              const headers = ["When", "Type", "Item", "Qty", "Unit", "Unit cost", "Total cost", "Reason", "Order"];
+              const rows = [...state.stockMovements].reverse().map((move) => {
+                const ing = state.ingredients.find((i) => i.id === move.ingredientId);
+                const name = ing
+                  ? ingredientLabel(ing)
+                  : state.products.find((p) => p.id === move.productId)?.name ?? "Item";
+                return [move.at, move.type, name, String(move.qty), ing?.unit || "", String(move.unitCostPaisa), String(move.totalCostPaisa), move.reason, move.orderId || ""];
+              });
+              downloadCsv(`stock-movements-${localDate()}.csv`, headers, rows);
+            }}>Export movements CSV</Button>
+          </div>
+        </div>
+        <p className="mt-1 text-sm text-muted">Valuation uses weighted average purchase cost. Consumption = sales + out. Reports use the live ledger.</p>
+        <div className="mt-3 grid gap-3 sm:grid-cols-3">
+          <div className="rounded-xl bg-surface p-3 text-sm">
+            <p className="font-semibold">By category (value)</p>
+            <ul className="mt-2 space-y-1">
+              {Object.entries(activeItems.reduce((acc: Record<string, number>, item) => {
+                const key = String(item.category || item.kind || "other");
+                acc[key] = (acc[key] || 0) + Math.round(Math.max(0, item.stockQty) * item.avgCostPaisa);
+                return acc;
+              }, {})).filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([cat, val]) => (
+                <li key={cat} className="flex justify-between gap-2"><span>{cat}</span><span>{formatPkr(val)}</span></li>
+              ))}
+            </ul>
+          </div>
+          <div className="rounded-xl bg-surface p-3 text-sm">
+            <p className="font-semibold">Most consumed (ledger)</p>
+            <ul className="mt-2 space-y-1">
+              {Object.entries(state.stockMovements.filter((m) => m.type === "sale" || m.type === "reversal").reduce((acc: Record<string, number>, m) => {
+                const id = m.ingredientId || m.productId || "?";
+                acc[id] = (acc[id] || 0) - m.qty;
+                return acc;
+              }, {})).filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([id, qty]) => {
+                const ing = state.ingredients.find((i) => i.id === id);
+                const name = ing ? ingredientLabel(ing) : state.products.find((p) => p.id === id)?.name || id;
+                return <li key={id} className="flex justify-between gap-2"><span className="truncate">{name}</span><span>{Math.round(qty)}</span></li>;
+              })}
+            </ul>
+          </div>
+          <div className="rounded-xl bg-surface p-3 text-sm">
+            <p className="font-semibold">Recent purchases</p>
+            <ul className="mt-2 space-y-1">
+              {state.stockMovements.filter((m) => m.type === "purchase").slice().reverse().slice(0, 8).map((m) => {
+                const ing = state.ingredients.find((i) => i.id === m.ingredientId);
+                const name = ing ? ingredientLabel(ing) : "Item";
+                return <li key={m.id} className="flex justify-between gap-2"><span className="truncate">{name}</span><span>+{m.qty}</span></li>;
+              })}
+            </ul>
+          </div>
+        </div>
+        <h3 className="mt-4 font-display text-xl">Recent movements</h3>
         {state.stockMovements.length === 0 ? <p className="mt-2 text-sm text-muted">No stock movements yet. Counts stay at zero until you receive stock.</p> : (
           <ul className="mt-2 grid gap-2">
-            {[...state.stockMovements].reverse().slice(0, 20).map((move) => {
-              const name = state.ingredients.find((item) => item.id === move.ingredientId)?.name
-                ?? state.products.find((item) => item.id === move.productId)?.name
+            {[...state.stockMovements].reverse().slice(0, 30).map((move) => {
+              const ing = state.ingredients.find((item) => item.id === move.ingredientId);
+              const name = ing
+                ? ingredientLabel(ing)
+                : state.products.find((item) => item.id === move.productId)?.name
                 ?? "Item";
               const label =
                 move.type === "sale" ? "Used in Sales"
@@ -82,12 +282,17 @@ export function InventoryScreen() {
                 : move.type === "reversal" ? "Reversed"
                 : move.type === "adjustment" ? "Adjustment"
                 : move.type === "out" ? "Taken out"
+                : move.type === "opening" ? "Opening stock"
+                : move.type === "purchase_return" ? "Returned to supplier"
                 : move.type;
-              const unit = state.ingredients.find((item) => item.id === move.ingredientId)?.unit ?? "";
+              const unit = ing?.unit ?? "";
               return (
                 <li key={move.id} className="flex justify-between gap-3 rounded-xl bg-surface px-3 py-2 text-sm">
-                  <span>{name} · {label} · {move.qty > 0 ? "+" : ""}{move.qty} {unit}</span>
-                  <span className="text-muted">{move.reason}</span>
+                  <span>
+                    {name} · {label} · {ing ? `${move.qty > 0 ? "+" : "−"}${formatIngredientStock(ing, Math.abs(move.qty))}` : `${move.qty > 0 ? "+" : ""}${move.qty} ${unit}`}
+                    {ing && move.balanceBefore != null && move.balanceAfter != null ? ` (${formatIngredientStock(ing, move.balanceBefore)} → ${formatIngredientStock(ing, move.balanceAfter)})` : ""}
+                  </span>
+                  <span className="text-muted">{move.at.slice(0, 16).replace("T", " ")}{move.actor ? ` · ${move.actor}` : ""} · {move.reason}</span>
                 </li>
               );
             })}
@@ -105,15 +310,92 @@ function IngredientForm({ ingredient, onClose }: { ingredient: Ingredient | null
   const pos = usePos();
   const [draft, setDraft] = useState<Ingredient | null>(null);
   const [seen, setSeen] = useState<string | null>(null);
-  if (ingredient && seen !== ingredient.id + ingredient.name) {
-    setSeen(ingredient.id + ingredient.name);
+  const [invType, setInvType] = useState<"weight" | "quantity" | "drink" | "other">("weight");
+  const [customBrand, setCustomBrand] = useState(false);
+  const [customSize, setCustomSize] = useState(false);
+  if (ingredient && seen !== ingredient.id + (ingredient.name || "") + (ingredient.sizeLabel || "")) {
+    setSeen(ingredient.id + (ingredient.name || "") + (ingredient.sizeLabel || ""));
     setDraft(ingredient);
+    setInvType("weight");
+    setCustomBrand(false);
+    setCustomSize(false);
   }
   if (!ingredient || !draft) return null;
+  const isVariant = Boolean(draft.parentId);
+  const typed = !draft.id && !isVariant;
+  const BRANDS = ["Pepsi", "Coca-Cola", "Sprite", "7UP", "Fanta", "Mirinda", "Mountain Dew", "Sting"];
+  const SIZES = ["250ml", "300ml", "345ml", "500ml", "1L", "1.5L", "2.25L"];
+  function pickType(next: typeof invType) {
+    setInvType(next);
+    if (next === "weight") setDraft({ ...draft!, unit: "g", purchaseUnit: "kg", conversionFactor: 1000, kind: "ingredient", category: undefined, brand: undefined, sizeLabel: undefined, packRules: undefined });
+    else if (next === "quantity") setDraft({ ...draft!, unit: "pcs", purchaseUnit: "pcs", conversionFactor: 1, kind: "ingredient", category: undefined, brand: undefined, sizeLabel: undefined, packRules: undefined });
+    else if (next === "drink") setDraft({ ...draft!, unit: "pcs", purchaseUnit: "pcs", conversionFactor: 1, kind: "direct", category: "Drinks", name: draft!.brand || "", packRules: undefined });
+  }
   return (
-    <Modal open title={draft.id ? "Edit ingredient" : "New ingredient"} onClose={onClose}>
+    <Modal open title={draft.id ? (isVariant ? "Edit variant" : "Edit stock item") : (isVariant ? "New size / variant" : "New stock item")} onClose={onClose}>
       <div className="grid gap-3">
-        <Field label="Name"><input className={controlClass} value={draft.name} onChange={(event) => setDraft({ ...draft, name: event.target.value })} /></Field>
+        {typed ? (
+          <Field label="Inventory type">
+            <select className={controlClass} value={invType} onChange={(event) => pickType(event.target.value as typeof invType)}>
+              <option value="weight">Weight based (buy in KG, used in grams)</option>
+              <option value="quantity">Quantity based (NO.: eggs, buns, cups)</option>
+              <option value="drink">Drink (brand + size, counted in bottles)</option>
+              <option value="other">Other (liquids / custom unit)</option>
+            </select>
+          </Field>
+        ) : null}
+        {typed && invType === "drink" ? (
+          <div className="grid gap-3">
+            <div className="grid grid-cols-2 gap-3">
+              <Field label="Brand">
+                <select className={controlClass} value={customBrand ? "__other" : draft.brand || ""} onChange={(event) => {
+                  if (event.target.value === "__other") { setCustomBrand(true); setDraft({ ...draft, brand: "", name: "" }); }
+                  else { setCustomBrand(false); setDraft({ ...draft, brand: event.target.value, name: event.target.value }); }
+                }}>
+                  <option value="">Choose brand</option>
+                  {BRANDS.map((b) => <option key={b} value={b}>{b}</option>)}
+                  <option value="__other">Other…</option>
+                </select>
+                {customBrand ? <input className={`${controlClass} mt-2`} value={draft.brand || ""} placeholder="Brand name" onChange={(event) => setDraft({ ...draft, brand: event.target.value, name: event.target.value })} /> : null}
+              </Field>
+              <Field label="Size">
+                <select className={controlClass} value={customSize ? "__other" : draft.sizeLabel || ""} onChange={(event) => {
+                  if (event.target.value === "__other") { setCustomSize(true); setDraft({ ...draft, sizeLabel: "" }); }
+                  else { setCustomSize(false); setDraft({ ...draft, sizeLabel: event.target.value }); }
+                }}>
+                  <option value="">Choose size</option>
+                  {SIZES.map((z) => <option key={z} value={z}>{z}</option>)}
+                  <option value="__other">Other…</option>
+                </select>
+                {customSize ? <input className={`${controlClass} mt-2`} value={draft.sizeLabel || ""} placeholder="e.g. 400ml" onChange={(event) => setDraft({ ...draft, sizeLabel: event.target.value })} /> : null}
+              </Field>
+            </div>
+            <Field label="Selling rate per bottle (Rs)">
+              <input className={controlClass} inputMode="decimal" value={draft.sellingPricePaisa ? String(draft.sellingPricePaisa / 100) : ""} placeholder="0" onChange={(event) => setDraft({ ...draft, sellingPricePaisa: Math.round((Number(event.target.value) || 0) * 100) })} />
+            </Field>
+            <p className="text-xs text-muted">Each brand + size is its own stock item (Pepsi 500ml and Pepsi 1.5L are never mixed). Stock is counted in bottles, not ml.</p>
+          </div>
+        ) : (
+          <>
+        <Field label="Name">
+          <input className={controlClass} value={draft.name} onChange={(event) => setDraft({ ...draft, name: event.target.value })} placeholder="e.g. Eggs or 7UP" />
+        </Field>
+        <div className="grid grid-cols-2 gap-3">
+          <Field label="Brand (optional)">
+            <input className={controlClass} value={draft.brand || ""} onChange={(event) => setDraft({ ...draft, brand: event.target.value })} placeholder="e.g. 7UP, Pepsi" />
+          </Field>
+          <Field label="Size / variant">
+            <input className={controlClass} value={draft.sizeLabel || ""} onChange={(event) => setDraft({ ...draft, sizeLabel: event.target.value })} placeholder="e.g. 250ml, 1.5L" />
+          </Field>
+        </div>
+          </>
+        )}
+        {typed && invType !== "other" ? (
+          <p className="rounded-xl bg-surface-2 p-3 text-sm">
+            {invType === "weight" ? "Buy in KG, stored and deducted in grams (1 KG = 1000 g)." : invType === "drink" ? "Counted in bottles (NO.). One sale deducts exactly the bottles sold." : "Counted in pieces (NO.). One recipe use deducts exactly that many."}
+          </p>
+        ) : (
+          <>
         <Field label="Unit">
           <select className={controlClass} value={draft.unit} onChange={(event) => setDraft({ ...draft, unit: event.target.value })}>
             <option value="g">grams (g)</option>
@@ -121,15 +403,74 @@ function IngredientForm({ ingredient, onClose }: { ingredient: Ingredient | null
             <option value="ml">millilitres (ml)</option>
             <option value="l">litres (l)</option>
             <option value="pcs">pieces (pcs)</option>
+            <option value="dozen">dozen</option>
+            <option value="bottle">bottle</option>
+            <option value="carton">carton</option>
+            <option value="can">can</option>
+            <option value="packet">packet</option>
+            <option value="box">box</option>
           </select>
         </Field>
-        <p className="text-xs text-muted">Keep one base unit per ingredient. 1 kg = 1000 g, 1 l = 1000 ml — enter recipe quantities in the same unit you stock in.</p>
-        <Field label="Low stock"><input className={controlClass} value={String(draft.minQty)} onChange={(event) => setDraft({ ...draft, minQty: Number(event.target.value) || 0 })} /></Field>
-        <select className={controlClass} value={draft.kind} onChange={(event) => setDraft({ ...draft, kind: event.target.value as Ingredient["kind"] })}>
-          <option value="ingredient">Ingredient</option>
-          <option value="packaging">Packaging</option>
-        </select>
-        <p className="text-xs text-muted">Opening quantity is not typed here. Use a stock movement so there is a record.</p>
+        <div className="grid gap-2 rounded-xl border border-border p-3">
+          <p className="text-sm font-medium">Packing (optional)</p>
+          <p className="text-xs text-muted">Tell the system what one pack holds so purchases convert exactly, e.g. 1 carton = 12 bottle, then 1 bottle = 1500 ml. Grams and ml are never mixed without a rule.</p>
+          {(draft.packRules ?? []).map((rule, index) => (
+            <div key={index} className="grid grid-cols-[auto_5rem_auto_6rem_auto] items-center gap-2 text-sm">
+              <span>1</span>
+              <input className={controlClass} value={rule.unit} placeholder="carton" onChange={(event) => setDraft({ ...draft, packRules: (draft.packRules ?? []).map((r, i) => (i === index ? { ...r, unit: event.target.value } : r)) })} />
+              <span>=</span>
+              <input className={controlClass} inputMode="decimal" value={String(rule.contains || "")} placeholder="12" onChange={(event) => setDraft({ ...draft, packRules: (draft.packRules ?? []).map((r, i) => (i === index ? { ...r, contains: Number(event.target.value) || 0 } : r)) })} />
+              <input className={controlClass} value={rule.containsUnit} placeholder="bottle" onChange={(event) => setDraft({ ...draft, packRules: (draft.packRules ?? []).map((r, i) => (i === index ? { ...r, containsUnit: event.target.value } : r)) })} />
+              <Button variant="ghost" onClick={() => setDraft({ ...draft, packRules: (draft.packRules ?? []).filter((_, i) => i !== index) })}>Remove</Button>
+            </div>
+          ))}
+          {validatePackRules(draft.packRules) ? <p className="text-sm text-danger">{validatePackRules(draft.packRules)}</p> : null}
+          <Button variant="outline" onClick={() => setDraft({ ...draft, packRules: [...(draft.packRules ?? []), { unit: "", contains: 0, containsUnit: "" }] })}>Add packing rule</Button>
+        </div>
+          </>
+        )}
+        {!draft.id ? (
+          <div className="grid grid-cols-2 gap-3">
+            <Field label={`Opening quantity (${typed && invType === "weight" ? "KG" : draft.unit === "pcs" ? (invType === "drink" ? "bottles" : "NO.") : draft.unit})`}>
+              <input className={controlClass} inputMode="decimal" value={draft.stockQty ? String(typed && invType === "weight" ? draft.stockQty / 1000 : draft.stockQty) : ""} placeholder="0" onChange={(event) => setDraft({ ...draft, stockQty: typed && invType === "weight" ? Math.round((Number(event.target.value) || 0) * 1000 * 1000) / 1000 : Number(event.target.value) || 0 })} />
+            </Field>
+            {typed && invType === "weight" ? (
+              <Field label="Purchase rate per KG (Rs)">
+                <input className={controlClass} inputMode="decimal" value={draft.avgCostPaisa ? String((draft.avgCostPaisa * 1000) / 100) : ""} placeholder="0" onChange={(event) => setDraft({ ...draft, avgCostPaisa: ((Number(event.target.value) || 0) * 100) / 1000 })} />
+              </Field>
+            ) : (
+              <Field label={typed && invType === "drink" ? "Purchase rate per bottle (Rs)" : `Cost per ${draft.unit} (Rs)`}>
+                <input className={controlClass} inputMode="decimal" value={draft.avgCostPaisa ? String(draft.avgCostPaisa / 100) : ""} placeholder="0" onChange={(event) => setDraft({ ...draft, avgCostPaisa: Math.round((Number(event.target.value) || 0) * 100 * 1000) / 1000 })} />
+              </Field>
+            )}
+          </div>
+        ) : null}
+        <p className="text-xs text-muted">Keep one base unit per item. 1 kg = 1000 g, 1 l = 1000 ml, 1 dozen = 12 pcs.</p>
+        <div className="grid grid-cols-2 gap-3">
+          <Field label="Low stock alert">
+            <input className={controlClass} value={String(draft.minQty)} onChange={(event) => setDraft({ ...draft, minQty: Number(event.target.value) || 0 })} />
+          </Field>
+          <Field label="Type">
+            <select className={controlClass} value={draft.kind} onChange={(event) => setDraft({ ...draft, kind: event.target.value as Ingredient["kind"] })}>
+              <option value="ingredient">Ingredient (recipe)</option>
+              <option value="direct">Direct sale (drinks, snacks)</option>
+              <option value="packaging">Packaging</option>
+              <option value="prepared">Prepared in-house</option>
+            </select>
+          </Field>
+        </div>
+        <div className="grid grid-cols-2 gap-3">
+          <Field label="Supplier (optional)">
+            <input className={controlClass} value={draft.supplier || ""} onChange={(event) => setDraft({ ...draft, supplier: event.target.value })} />
+          </Field>
+          <Field label="SKU / barcode">
+            <input className={controlClass} value={draft.barcode || draft.sku || ""} onChange={(event) => setDraft({ ...draft, barcode: event.target.value, sku: event.target.value })} />
+          </Field>
+        </div>
+        <Field label="Notes">
+          <input className={controlClass} value={draft.notes || ""} onChange={(event) => setDraft({ ...draft, notes: event.target.value })} />
+        </Field>
+        <p className="text-xs text-muted">{draft.id ? "To change the quantity of an existing item, use a Stock movement so every change is recorded." : "Opening quantity is saved as an Opening stock movement in the ledger."}</p>
         <Button onClick={() => void act(() => pos.saveIngredient(draft), "Saved").then(onClose)}>Save</Button>
       </div>
     </Modal>
@@ -141,7 +482,7 @@ function MovementForm({ open, onClose }: { open: boolean; onClose: () => void })
   const state = pos.state!;
   const activeIngredients = state.ingredients.filter((item) => item.active);
   const [ingredientId, setIngredientId] = useState("");
-  const [type, setType] = useState<"purchase" | "out" | "wastage" | "adjustment">("purchase");
+  const [type, setType] = useState<"purchase" | "purchase_return" | "out" | "wastage" | "adjustment" | "count">("purchase");
   const [qty, setQty] = useState("");
   const [entryUnit, setEntryUnit] = useState("");
   const [cost, setCost] = useState("");
@@ -172,7 +513,7 @@ function MovementForm({ open, onClose }: { open: boolean; onClose: () => void })
   const parsedQty = parseQty(qty);
   const converted =
     parsedQty !== null && parsedQty > 0
-      ? convertToIngredientUnit(parsedQty, effectiveEntryUnit, stockUnit)
+      ? convertToIngredientUnit(parsedQty, effectiveEntryUnit, stockUnit, selected?.packagingFactor, selected?.packRules)
       : null;
   const totalPaidPaisa = type === "purchase" ? rupeesToPaisa(cost || "") : null;
   // Precise unit cost (may be fractional, e.g. 4.5 paisa/g) — never round before dividing.
@@ -213,7 +554,7 @@ function MovementForm({ open, onClose }: { open: boolean; onClose: () => void })
             <option value="">— Select ingredient —</option>
             {activeIngredients.map((item) => (
               <option key={item.id} value={item.id}>
-                {item.name} (stock unit: {item.unit}) · on hand {item.stockQty} {item.unit}
+                {ingredientLabel(item)} (stock unit: {item.unit}) · on hand {formatIngredientStock(item)}
               </option>
             ))}
           </select>
@@ -221,10 +562,25 @@ function MovementForm({ open, onClose }: { open: boolean; onClose: () => void })
 
         <select className={controlClass} value={type} onChange={(event) => setType(event.target.value as typeof type)}>
           <option value="purchase">Purchase in</option>
-          <option value="out">Used / out</option>
+          <option value="purchase_return">Return to supplier</option>
+          <option value="out">Remove stock (used / out)</option>
           <option value="wastage">Wastage</option>
-          <option value="adjustment">Adjustment</option>
+          <option value="count">Correct stock: enter the actual counted quantity</option>
+          <option value="adjustment">Adjustment (add / remove an amount)</option>
         </select>
+        {type === "count" && selected ? (
+          <p className="rounded-xl border border-border bg-surface-2 px-3 py-2 text-sm">
+            System has <strong>{formatIngredientStock(selected)}</strong>.{" "}
+            {converted && !converted.error ? (
+              <>
+                You counted <strong>{formatIngredientStock(selected, converted.qty)}</strong> → difference{" "}
+                <strong>{converted.qty - selected.stockQty > 0 ? "+" : ""}{formatIngredientStock(selected, Math.round((converted.qty - selected.stockQty) * 1000) / 1000)}</strong>
+              </>
+            ) : (
+              "Enter the quantity you actually counted below."
+            )}
+          </p>
+        ) : null}
         {type === "adjustment" ? (
           <label className="text-sm">
             <input type="checkbox" checked={adjustmentIn} onChange={(event) => setAdjustmentIn(event.target.checked)} /> Add stock
@@ -246,6 +602,9 @@ function MovementForm({ open, onClose }: { open: boolean; onClose: () => void })
               <option value="dozen">dozen</option>
               <option value="packet">packet</option>
               <option value="box">box</option>
+              {[...new Set((selected?.packRules ?? []).map((rule) => rule.unit.trim().toLowerCase()))]
+                .filter((unit) => !["g", "kg", "ml", "l", "pcs", "dozen", "packet", "box"].includes(unit))
+                .map((unit) => <option key={unit} value={unit}>{unit}</option>)}
             </select>
           </Field>
         </div>
@@ -359,11 +718,20 @@ function MovementForm({ open, onClose }: { open: boolean; onClose: () => void })
               window.alert("Write a short reason (at least 3 characters).");
               return;
             }
+            if (type === "count") {
+              void act(
+                () => pos.adjustStockTo({ ingredientId: selected.id, actualQty: converted.qty, reason: reason.trim(), day }),
+                "Stock corrected",
+              ).then((ok) => {
+                if (ok !== null) onClose();
+              });
+              return;
+            }
             void act(
               () =>
                 pos.postStock({
                   ingredientId: selected.id,
-                  type,
+                  type: type as Exclude<typeof type, "count">,
                   qty: converted.qty,
                   adjustmentIn,
                   unitCostPaisa: unitCost,
@@ -386,34 +754,98 @@ function MovementForm({ open, onClose }: { open: boolean; onClose: () => void })
   );
 }
 
+function recipeUnitChoices(ing: Ingredient | undefined): string[] {
+  if (!ing) return [];
+  const dim = dimensionOf(ing.unit);
+  const base = dim === "mass" ? ["g", "kg", "mg"] : dim === "volume" ? ["ml", "l"] : dim === "count" ? ["pcs", "dozen"] : [ing.unit];
+  const fromRules = (ing.packRules ?? []).flatMap((rule) => [rule.unit.trim().toLowerCase()]);
+  return [...new Set([ing.unit.trim().toLowerCase(), ...base, ...fromRules])];
+}
+
 function RecipeForm({ open, onClose }: { open: boolean; onClose: () => void }) {
   const pos = usePos();
   const state = pos.state!;
   const firstIng = state.ingredients.find((item) => item.active)?.id ?? "";
+  type Line = { ingredientId: string; qty: string; unit: string };
+  const blankLine = (): Line => ({ ingredientId: firstIng, qty: "", unit: state.ingredients.find((i) => i.id === firstIng)?.unit ?? "" });
+  const firstProduct = state.products[0];
   const [recipeId, setRecipeId] = useState("");
-  const [target, setTarget] = useState(state.products[0]?.id ?? "");
+  const [target, setTarget] = useState(firstProduct?.id ?? "");
   const [kind, setKind] = useState<"product" | "deal">("product");
-  const [sizeName, setSizeName] = useState("");
-  const [lines, setLines] = useState<{ ingredientId: string; qty: string }[]>([{ ingredientId: firstIng, qty: "1" }]);
+  const [sizeName, setSizeName] = useState(firstProduct?.sizes[0]?.name ?? "");
+  const [flavour, setFlavour] = useState("");
+  const [lines, setLines] = useState<Line[]>([blankLine()]);
   const [active, setActive] = useState(true);
   const product = kind === "product" ? state.products.find((item) => item.id === target) : null;
   const sizes = product?.sizes.map((s) => s.name) ?? [];
 
-  function loadRecipe(id: string) {
-    const recipe = state.recipes.find((item) => item.id === id);
+  const findExisting = (k: "product" | "deal", id: string, size: string, fl: string) =>
+    state.recipes.find(
+      (r) =>
+        r.active &&
+        !r.isAdjustment &&
+        (k === "product" ? r.productId === id : r.dealId === id) &&
+        (r.sizeName ?? "") === size &&
+        (r.flavourName ?? "") === fl,
+    );
+  const hasRecipeFor = (size: string) => Boolean(findExisting("product", target, size, ""));
+
+  function showRecipe(k: "product" | "deal", id: string, size: string, fl: string) {
+    const recipe = findExisting(k, id, size, fl);
     if (!recipe) {
       setRecipeId("");
-      setLines([{ ingredientId: firstIng, qty: "1" }]);
+      setLines([blankLine()]);
       setActive(true);
-      setSizeName("");
       return;
     }
     setRecipeId(recipe.id);
-    setKind(recipe.productId ? "product" : "deal");
-    setTarget(recipe.productId ?? recipe.dealId ?? "");
-    setSizeName(recipe.sizeName ?? "");
     setActive(recipe.active);
-    setLines(recipe.lines.map((line) => ({ ingredientId: line.ingredientId, qty: String(line.qty) })));
+    setLines(
+      recipe.lines.map((line) => {
+        const ing = state.ingredients.find((i) => i.id === line.ingredientId);
+        return { ingredientId: line.ingredientId, qty: String(line.qty), unit: ing?.unit ?? "" };
+      }),
+    );
+  }
+
+  function choose(k: "product" | "deal", id: string, size: string, fl: string) {
+    setKind(k);
+    setTarget(id);
+    setSizeName(size);
+    setFlavour(fl);
+    showRecipe(k, id, size, fl);
+  }
+
+  function onTarget(k: "product" | "deal", id: string) {
+    const p = k === "product" ? state.products.find((x) => x.id === id) : null;
+    choose(k, id, p?.sizes[0]?.name ?? "", "");
+  }
+
+  function save() {
+    if (!target) return void act(() => Promise.reject(new Error("Choose a product or deal first.")));
+    if (lines.length === 0) return void act(() => Promise.reject(new Error("Add at least one ingredient.")));
+    const parsed: Recipe["lines"] = [];
+    for (const line of lines) {
+      const ing = state.ingredients.find((i) => i.id === line.ingredientId);
+      const q = parseQty(line.qty);
+      if (!ing) return void act(() => Promise.reject(new Error("Choose an ingredient on every line.")));
+      if (q === null || !(q > 0)) return void act(() => Promise.reject(new Error(`Enter a quantity above zero for ${ing.name}.`)));
+      const unit = (line.unit || ing.unit).trim().toLowerCase();
+      parsed.push(unit === ing.unit.trim().toLowerCase() ? { ingredientId: ing.id, qty: q } : { ingredientId: ing.id, qty: q, entryQty: q, entryUnit: unit });
+    }
+    const recipe: Recipe = {
+      id: recipeId || "",
+      productId: kind === "product" ? target : null,
+      dealId: kind === "deal" ? target : null,
+      sizeName: kind === "product" ? sizeName.trim() || null : null,
+      flavourName: flavour || null,
+      lines: parsed,
+      active,
+      note: "",
+    };
+    void act(() => pos.saveRecipe(recipe), "Recipe saved").then((ok) => {
+      if (ok !== null) onClose();
+    });
   }
 
   function labelFor(recipe: Recipe) {
@@ -422,75 +854,81 @@ function RecipeForm({ open, onClose }: { open: boolean; onClose: () => void }) {
       (recipe.dealId && state.deals.find((d) => d.id === recipe.dealId)?.title) ||
       "Recipe";
     const size = recipe.sizeName ? ` · ${recipe.sizeName}` : "";
-    return `${recipe.active ? "●" : "○"} ${name}${size} (${recipe.lines.length} lines)`;
+    const fl = recipe.flavourName ? ` · ${recipe.flavourName}` : "";
+    return `${recipe.active ? "●" : "○"} ${name}${size}${fl} (${recipe.lines.length} lines)`;
   }
 
   return (
     <Modal open={open} title="Recipe" onClose={onClose} wide>
       <div className="grid gap-3">
         <p className="text-sm text-muted">
-          Recipe qty must be in the <strong>same unit the ingredient is stocked in</strong> (shown next to name).
-          Example: Cheese stocked in <strong>g</strong> → enter 100 for 100 g per serving. On each sale the system deducts that many grams and multiplies by the current average cost per gram.
+          Each size has its <strong>own</strong> recipe. Pick the product, then the size, then enter what one serving uses. You can type any compatible unit (for example 0.25 kg); it is converted to the stock unit automatically.
         </p>
         {state.recipes.length > 0 ? (
-          <Field label="Load existing recipe">
-            <select className={controlClass} value={recipeId} onChange={(event) => loadRecipe(event.target.value)}>
-              <option value="">— New recipe —</option>
+          <Field label="Jump to an existing recipe">
+            <select
+              className={controlClass}
+              value={recipeId}
+              onChange={(event) => {
+                const r = state.recipes.find((item) => item.id === event.target.value);
+                if (r) choose(r.productId ? "product" : "deal", r.productId ?? r.dealId ?? "", r.sizeName ?? "", r.flavourName ?? "");
+              }}
+            >
+              <option value="">— Choose —</option>
               {state.recipes.map((recipe) => (
                 <option key={recipe.id} value={recipe.id}>{labelFor(recipe)}</option>
               ))}
             </select>
           </Field>
         ) : null}
-        <select className={controlClass} value={kind} onChange={(event) => { setKind(event.target.value as typeof kind); setRecipeId(""); }}>
+        <select className={controlClass} value={kind} onChange={(event) => { const k = event.target.value as typeof kind; onTarget(k, (k === "product" ? state.products : state.deals)[0]?.id ?? ""); }}>
           <option value="product">Product</option>
-          <option value="deal">Deal</option>
+          <option value="deal">Deal (extras only: components use their own recipes)</option>
         </select>
-        <select className={controlClass} value={target} onChange={(event) => { setTarget(event.target.value); setRecipeId(""); }}>
+        <select className={controlClass} value={target} onChange={(event) => onTarget(kind, event.target.value)}>
           {(kind === "product" ? state.products : state.deals).map((item) => (
             <option key={item.id} value={item.id}>{"name" in item ? item.name : item.title}</option>
           ))}
         </select>
-        {kind === "product" ? (
-          <Field label="Size">
-            <select className={controlClass} value={sizeName} onChange={(event) => setSizeName(event.target.value)}>
-              <option value="">Any / default</option>
-              {sizes.map((name) => <option key={name} value={name}>{name}</option>)}
+        {kind === "product" && sizes.length > 0 ? (
+          <Field label="Size / variant">
+            <select className={controlClass} value={sizeName} onChange={(event) => choose(kind, target, event.target.value, flavour)}>
+              {sizes.map((name) => <option key={name} value={name}>{name}{hasRecipeFor(name) ? " ✓ has recipe" : " · no recipe yet"}</option>)}
             </select>
           </Field>
         ) : null}
-        <p className="text-xs font-medium text-muted">Ingredients consumed</p>
+        {kind === "product" && (product?.flavours.length ?? 0) > 0 ? (
+          <Field label="Flavour">
+            <select className={controlClass} value={flavour} onChange={(event) => choose(kind, target, sizeName, event.target.value)}>
+              <option value="">Base recipe (used when a flavour has none)</option>
+              {product!.flavours.map((f) => <option key={f.id} value={f.name}>{f.name} only</option>)}
+            </select>
+          </Field>
+        ) : null}
+        <p className="text-xs font-medium text-muted">{recipeId ? "Editing the saved recipe for this selection" : "No recipe saved yet for this selection"}</p>
         {lines.map((line, index) => {
           const ing = state.ingredients.find((item) => item.id === line.ingredientId);
+          const choices = recipeUnitChoices(ing);
+          const patch = (change: Partial<Line>) => setLines(lines.map((item, i) => (i === index ? { ...item, ...change } : item)));
           return (
-          <div key={index} className="grid grid-cols-[1fr_5rem_3rem_auto] gap-2 items-center">
-            <select className={controlClass} value={line.ingredientId} onChange={(event) => setLines(lines.map((item, itemIndex) => itemIndex === index ? { ...item, ingredientId: event.target.value } : item))}>
-              {state.ingredients.filter((item) => item.active).map((item) => (
-                <option key={item.id} value={item.id}>{item.name} ({item.unit})</option>
-              ))}
-            </select>
-            <input className={controlClass} value={line.qty} inputMode="decimal" onChange={(event) => setLines(lines.map((item, itemIndex) => itemIndex === index ? { ...item, qty: event.target.value } : item))} />
-            <span className="text-xs text-muted">{ing?.unit ?? ""}</span>
-            <Button variant="ghost" onClick={() => setLines(lines.filter((_, i) => i !== index))}>Remove</Button>
-          </div>
+            <div key={index} className="grid grid-cols-[1fr_5rem_5rem_auto] items-center gap-2">
+              <select className={controlClass} value={line.ingredientId} onChange={(event) => patch({ ingredientId: event.target.value, unit: state.ingredients.find((i) => i.id === event.target.value)?.unit ?? "" })}>
+                {state.ingredients.filter((item) => item.active).map((item) => (
+                  <option key={item.id} value={item.id}>{item.name} (stock: {item.unit})</option>
+                ))}
+              </select>
+              <input className={controlClass} value={line.qty} inputMode="decimal" placeholder="qty" onChange={(event) => patch({ qty: event.target.value })} />
+              <select className={controlClass} value={line.unit || ing?.unit || ""} onChange={(event) => patch({ unit: event.target.value })}>
+                {choices.map((u) => <option key={u} value={u}>{u}</option>)}
+              </select>
+              <Button variant="ghost" onClick={() => setLines(lines.filter((_, i) => i !== index))}>Remove</Button>
+            </div>
           );
         })}
-        <Button variant="outline" onClick={() => setLines([...lines, { ingredientId: firstIng, qty: "1" }])}>Add ingredient</Button>
+        <Button variant="outline" onClick={() => setLines([...lines, blankLine()])}>Add ingredient</Button>
         <label className="text-sm"><input type="checkbox" checked={active} onChange={(event) => setActive(event.target.checked)} /> Recipe is active</label>
-        <Button onClick={() => {
-          const parsed = lines.map((line) => ({ ingredientId: line.ingredientId, qty: parseQty(line.qty) ?? 0 }));
-          if (parsed.some((line) => !(line.qty > 0))) return;
-          const recipe: Recipe = {
-            id: recipeId || "",
-            productId: kind === "product" ? target : null,
-            dealId: kind === "deal" ? target : null,
-            sizeName: sizeName.trim() || null,
-            lines: parsed,
-            active,
-            note: "",
-          };
-          void act(() => pos.saveRecipe(recipe), "Recipe saved").then(onClose);
-        }}>{recipeId ? "Update recipe" : "Save recipe"}</Button>
+        <p className="text-xs text-muted">Changing a recipe only affects future sales. Past sales keep the exact quantities they used.</p>
+        <Button onClick={save}>{recipeId ? "Update recipe" : "Save recipe"}</Button>
       </div>
     </Modal>
   );
@@ -1008,29 +1446,70 @@ export function ReportsScreen() {
       </section>
       <section className="rounded-2xl border border-border bg-surface p-4">
         <h2 className="font-display text-2xl">Ingredient stock & usage</h2>
-        <p className="mb-3 text-sm text-muted">Current on-hand balances and movements in the selected date range.</p>
-        <div className="overflow-auto">
-          <table className="w-full min-w-[32rem] text-left text-sm">
-            <thead className="text-muted"><tr><th className="p-2">Ingredient</th><th className="p-2">On hand</th><th className="p-2">Used (range)</th><th className="p-2">Purchased</th><th className="p-2">Wastage</th></tr></thead>
-            <tbody>
-              {state.ingredients.filter((item) => item.active).map((item) => {
-                const moves = state.stockMovements.filter((m) => m.ingredientId === item.id && localDate(m.at) >= from && localDate(m.at) <= to);
-                const used = moves.filter((m) => m.type === "sale" || m.type === "out").reduce((s, m) => s + Math.abs(Math.min(0, m.qty)), 0);
-                const purchased = moves.filter((m) => m.type === "purchase").reduce((s, m) => s + Math.max(0, m.qty), 0);
-                const wastage = moves.filter((m) => m.type === "wastage").reduce((s, m) => s + Math.abs(Math.min(0, m.qty)), 0);
-                return (
-                  <tr key={item.id} className="border-t border-border">
-                    <td className="p-2 font-semibold">{item.name}</td>
-                    <td className="p-2">{item.stockQty} {item.unit}</td>
-                    <td className="p-2">{used} {item.unit}</td>
-                    <td className="p-2">{purchased} {item.unit}</td>
-                    <td className="p-2">{wastage} {item.unit}</td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
+        <p className="mb-3 text-sm text-muted">Built from the stock ledger for the selected dates: opening + purchases − net usage − wastage ± adjustments = closing. Cancelled or refunded sales are returned, not counted as usage.</p>
+        {(() => {
+          const rows = ingredientLedgerReport(state, { from, to }).filter((row) => row.active);
+          const food = foodCostReport(state, { from, to });
+          const gaps = rows.filter((row) => row.unledgeredQty !== 0);
+          const fmt = (n: number) => (Math.round(n * 1000) / 1000).toString();
+          return (
+            <>
+              {gaps.length > 0 ? (
+                <p className="note-box note-warn mb-3">
+                  {gaps.length} item{gaps.length === 1 ? "" : "s"} hold stock that was never entered through the ledger (for example {gaps[0]!.name}: {fmt(gaps[0]!.unledgeredQty)} {gaps[0]!.unit}). Their opening/closing figures include that amount only in “On hand”. Post an Opening stock or Adjustment to fix it.
+                </p>
+              ) : null}
+              {!food.complete ? (
+                <p className="note-box note-warn mb-3">
+                  Food cost is incomplete: {food.incompleteOrders > 0 ? `${food.incompleteOrders} sale(s) had no stock cost recorded` : ""}{food.incompleteOrders > 0 && food.zeroCostItems.length > 0 ? "; " : ""}{food.zeroCostItems.length > 0 ? `no purchase cost for ${food.zeroCostItems.slice(0, 4).join(", ")}` : ""}.
+                </p>
+              ) : null}
+              <div className="overflow-auto">
+                <table className="w-full min-w-[56rem] text-left text-sm">
+                  <thead className="text-muted">
+                    <tr>
+                      <th className="p-2">Ingredient</th><th className="p-2">Opening</th><th className="p-2">Purchased</th><th className="p-2">Used (net)</th>
+                      <th className="p-2">Expected (recipes)</th><th className="p-2">Returned</th><th className="p-2">Wastage</th><th className="p-2">Adjust</th><th className="p-2">Closing</th><th className="p-2">On hand</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {rows.map((row) => (
+                      <tr key={row.id} className="border-t border-border">
+                        <td className="p-2 font-semibold">{row.name}</td>
+                        <td className="p-2">{fmt(row.opening + row.openingEntries)}</td>
+                        <td className="p-2">{fmt(row.purchases - row.purchaseReturns)}</td>
+                        <td className="p-2">{fmt(row.netConsumption)} {row.unit}</td>
+                        <td className={row.consumptionGap !== 0 ? "p-2 text-danger" : "p-2"}>{fmt(row.theoreticalConsumption)}</td>
+                        <td className="p-2">{fmt(row.saleReversals)}</td>
+                        <td className="p-2">{fmt(row.wastage)}</td>
+                        <td className="p-2">{fmt(row.adjustments)}</td>
+                        <td className="p-2">{fmt(row.closing)}</td>
+                        <td className="p-2">{fmt(row.currentBalance)} {row.unit}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <h3 className="mt-5 font-display text-xl">Product consumption</h3>
+              <div className="overflow-auto">
+                <table className="w-full min-w-[32rem] text-left text-sm">
+                  <thead className="text-muted"><tr><th className="p-2">Product · size</th><th className="p-2">Sold</th><th className="p-2">Stock used</th><th className="p-2">Cost</th></tr></thead>
+                  <tbody>
+                    {productConsumptionReport(state, { from, to }).map((row) => (
+                      <tr key={row.key} className="border-t border-border align-top">
+                        <td className="p-2 font-semibold">{row.product}{row.variant ? ` · ${row.variant}` : ""}{row.incomplete ? " ⚠" : ""}</td>
+                        <td className="p-2">{row.qtySold}</td>
+                        <td className="p-2">{row.consumption.map((c) => `${c.name} ${fmt(c.qty)}${c.unit}`).join(", ") || "—"}</td>
+                        <td className="p-2">{formatPkr(row.costPaisa)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <p className="mt-2 text-sm text-muted">Revenue {formatPkr(food.revenuePaisa)} · Ingredient cost {formatPkr(food.cogsPaisa)} · Food cost {food.foodCostPercent === null ? "—" : `${food.foodCostPercent}%`}{food.complete ? "" : " (incomplete)"}</p>
+            </>
+          );
+        })()}
       </section>
     </div>
   );
@@ -1083,6 +1562,7 @@ export function SettingsScreen() {
   const [oldPassword, setOldPassword] = useState("");
   const [nextPassword, setNextPassword] = useState("");
   const [confirmReset, setConfirmReset] = useState("");
+  const [recoveryKey, setRecoveryKey] = useState("");
   return (
     <div className="grid max-w-3xl gap-6">
       <section className="grid gap-3 rounded-2xl border border-border bg-surface p-4">
@@ -1108,6 +1588,13 @@ export function SettingsScreen() {
         <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={settings.taxEnabled} onChange={(event) => setSettings({ ...settings, taxEnabled: event.target.checked })} /> Charge tax</label>
         <Field label="Tax percent"><input className={controlClass} value={String(settings.taxBps / 100)} onChange={(event) => setSettings({ ...settings, taxBps: Math.round(Number(event.target.value || 0) * 100) })} /></Field>
         <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={settings.blockNegativeStock} onChange={(event) => setSettings({ ...settings, blockNegativeStock: event.target.checked })} /> Block a sale if a recipe would take stock below zero</label>
+        <p className="note-box">
+          <strong>Cashier limits.</strong> These protect you from cash theft. A cashier can still cancel or give a bigger discount if an owner types their password on the spot.
+        </p>
+        <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={settings.cashierCanCancel} onChange={(event) => setSettings({ ...settings, cashierCanCancel: event.target.checked })} /> Cashiers can cancel bills without the owner</label>
+        <Field label="Biggest discount a cashier can give alone (percent)">
+          <input className={controlClass} inputMode="decimal" value={String(settings.cashierMaxDiscountPercent)} onChange={(event) => setSettings({ ...settings, cashierMaxDiscountPercent: Math.max(0, Math.min(100, Number(event.target.value) || 0)) })} />
+        </Field>
         <Field label="Frequent: days window"><input className={controlClass} value={String(settings.tagFrequentDays)} onChange={(event) => setSettings({ ...settings, tagFrequentDays: Number(event.target.value) || 0 })} /></Field>
         <Field label="Frequent: minimum different days"><input className={controlClass} value={String(settings.tagFrequentMinDays)} onChange={(event) => setSettings({ ...settings, tagFrequentMinDays: Number(event.target.value) || 0 })} /></Field>
         <Field label="Inactive after days"><input className={controlClass} value={String(settings.tagInactiveDays)} onChange={(event) => setSettings({ ...settings, tagInactiveDays: Number(event.target.value) || 0 })} /></Field>
@@ -1142,6 +1629,28 @@ export function SettingsScreen() {
         <Button variant="outline" onClick={() => void act(() => pos.changePassword(session.userId, nextPassword, oldPassword), "Password changed")}>Change my password</Button>
       </section>
       <section className="grid gap-3 rounded-2xl border border-border bg-surface p-4">
+        <h2 className="font-display text-2xl">Recovery key</h2>
+        <p className="text-sm text-muted">
+          If the owner forgets the password, this key resets it <strong>without deleting anything</strong>. It is shown only once. Write it down or print it and keep it somewhere safe (not on the till).
+          {state.meta.recoveryAt ? ` A key was created on ${new Date(state.meta.recoveryAt).toLocaleDateString()}; making a new one cancels the old one.` : " No key has been created yet."}
+        </p>
+        {recoveryKey ? (
+          <div className="rounded-xl border border-accent/50 bg-accent/10 p-4">
+            <p className="font-mono text-2xl tracking-wider text-accent">{recoveryKey}</p>
+            <p className="mt-2 text-xs text-muted">This will not be shown again. Anyone with this key can reset a till password.</p>
+            <div className="mt-3 flex gap-2">
+              <Button variant="outline" onClick={() => void navigator.clipboard?.writeText(recoveryKey).then(() => toast.success("Copied"))}>Copy</Button>
+              <Button variant="outline" onClick={() => window.print()}>Print</Button>
+              <Button variant="ghost" onClick={() => setRecoveryKey("")}>I saved it</Button>
+            </div>
+          </div>
+        ) : (
+          <Button variant="outline" onClick={() => void act(async () => { setRecoveryKey(await pos.createRecoveryKey()); })}>
+            {state.meta.recoveryAt ? "Make a new recovery key" : "Create recovery key"}
+          </Button>
+        )}
+      </section>
+      <section className="grid gap-3 rounded-2xl border border-border bg-surface p-4">
         <h2 className="font-display text-2xl">Backup</h2>
         <p className="text-sm text-muted">The backup file holds the till database and uploaded photos. Keep a copy before a big change. Restore replaces everything on this device.</p>
         <div className="flex flex-wrap gap-2">
@@ -1167,9 +1676,8 @@ export function SettingsScreen() {
       </section>
       <section className="rounded-2xl border border-border bg-surface p-4 text-sm">
         <h2 className="font-display text-2xl">About</h2>
-        <p className="mt-2">BeerFlow POS · by BeerFlow Technologies · v2.1.0</p>
+        <p className="mt-2">BeerFlow POS · by BeerFlow Technologies · v2.4.0</p>
         <p className="mt-2 text-muted">Currency is Pakistani rupees, stored as paisa so totals do not drift. Bills keep the names and prices from the moment they were saved.</p>
-        {readInstall()?.mode !== "wizard" ? <p className="mt-2 text-muted">Starter logins are {STARTER_LOGINS.map((login) => `${login.username} / ${login.password}`).join(" and ")}. Change them before a real service.</p> : null}
         <div className="mt-4"><BeerflowMark /></div>
       </section>
     </div>

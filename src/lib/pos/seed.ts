@@ -67,6 +67,11 @@ function settings(): Settings {
     taxEnabled: false,
     taxBps: 0,
     blockNegativeStock: false,
+    // New installs start strict; the owner can relax these in Settings.
+    cashierCanCancel: false,
+    cashierMaxDiscountPercent: 10,
+    /** New installs require complete recipes; tests/seed menus include recipes. */
+    requireCompleteRecipes: true,
     paymentMethods: [
       { id: "cash", label: "Cash", enabled: true },
       { id: "card", label: "Card", enabled: true },
@@ -396,7 +401,7 @@ function recipes(): Recipe[] {
 /** Starter till. Menu prices are from the shop card and website, not sample fiction. Stock starts at zero until the owner counts it. */
 export function createSeedState(now = new Date().toISOString()): AppState {
   return {
-    meta: { version: 2, nextOrder: 1001, createdAt: now },
+    meta: { version: 4, nextOrder: 1001, createdAt: now },
     settings: settings(),
     staff: [],
     categories: [
@@ -432,7 +437,7 @@ export function createSeedState(now = new Date().toISOString()): AppState {
  */
 export function createInstallState(now = new Date().toISOString()): AppState {
   return {
-    meta: { version: 2, nextOrder: 1001, createdAt: now },
+    meta: { version: 4, nextOrder: 1001, createdAt: now },
     settings: settings(),
     staff: [],
     categories: [],

@@ -3,6 +3,7 @@ import { ImagePlus } from "lucide-react";
 import { DealPicture, ProductPicture } from "@/components/pos/food-art";
 import { formatPkr, rupeesToPaisa, uid } from "@/lib/pos/money";
 import { usePos } from "@/lib/pos/store";
+import { formatIngredientStock, ingredientLabel } from "@/lib/pos/stock-display";
 import type { Deal, DealSlot, Product, ProductType } from "@/lib/pos/types";
 import { act, Button, controlClass, Field, Modal, paisaField } from "@/components/pos/ui";
 
@@ -37,12 +38,14 @@ function blankProduct(categoryId: string, type: ProductType = "other"): ProductD
     sizes: [],
     flavours: [],
     addons: [],
+    modifierGroups: [],
     halfAndHalf: false,
     trackStock: false,
     stockQty: 0,
     minStock: 0,
     active: true,
     sort: 50,
+    linkedStockId: null,
   };
 }
 
@@ -51,7 +54,14 @@ function fromProduct(product: Product): ProductDraft {
     ...product,
     basePrice: paisaField(product.basePricePaisa),
     costPrice: product.costPricePaisa === null ? "" : paisaField(product.costPricePaisa),
-    sizes: product.sizes.map((row) => ({ id: row.id, name: row.name, price: paisaField(row.pricePaisa) })),
+    sizes: product.sizes.map((row) => ({
+      id: row.id,
+      name: row.name,
+      price: paisaField(row.pricePaisa),
+      ingredientId: row.ingredientId ?? "",
+      extraQty: row.extraQty != null ? String(row.extraQty) : "",
+    })),
+    linkedStockId: product.linkedStockId ?? null,
     flavours: product.flavours.map((row) => ({ id: row.id, name: row.name, price: paisaField(row.pricePaisa) })),
     addons: product.addons.map((row) => ({
       id: row.id,
@@ -222,6 +232,38 @@ function rows(label: string, list: PriceRow[], onChange: (rows: PriceRow[]) => v
   );
 }
 
+/** Sizes that can each link to an exact stock variant (e.g. 7UP 1.5L). */
+function sizeRows(
+  list: PriceRow[],
+  onChange: (rows: PriceRow[]) => void,
+  ingredients: { id: string; name: string; unit: string; active: boolean; brand?: string; sizeLabel?: string; stockQty?: number }[],
+) {
+  const active = ingredients.filter((item) => item.active);
+  return (
+    <div className="grid gap-2">
+      <div className="flex items-center justify-between">
+        <p className="text-sm font-medium">Sizes / variants (optional)</p>
+        <Button variant="outline" onClick={() => onChange([...list, { id: uid(), name: "", price: "0", ingredientId: "", extraQty: "1" }])}>Add</Button>
+      </div>
+      {list.map((row) => (
+        <div key={row.id} className="grid gap-2 rounded-xl border border-border p-3 sm:grid-cols-[1fr_6rem_1fr_5rem_auto]">
+          <input className={controlClass} value={row.name} placeholder="Size e.g. 1.5L" onChange={(event) => onChange(list.map((item) => item.id === row.id ? { ...item, name: event.target.value } : item))} />
+          <input className={controlClass} value={row.price} inputMode="decimal" placeholder="Rs" onChange={(event) => onChange(list.map((item) => item.id === row.id ? { ...item, price: event.target.value } : item))} />
+          <select className={controlClass} value={row.ingredientId ?? ""} onChange={(event) => onChange(list.map((item) => item.id === row.id ? { ...item, ingredientId: event.target.value } : item))}>
+            <option value="">No stock link</option>
+            {active.map((ing) => {
+              const label = ingredientLabel(ing);
+              return <option key={ing.id} value={ing.id}>{label} ({ing.unit})</option>;
+            })}
+          </select>
+          <input className={controlClass} value={row.extraQty ?? "1"} inputMode="decimal" placeholder="Qty" onChange={(event) => onChange(list.map((item) => item.id === row.id ? { ...item, extraQty: event.target.value } : item))} />
+          <Button variant="ghost" onClick={() => onChange(list.filter((item) => item.id !== row.id))}>Remove</Button>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 /** Extras with optional ingredient consumption (e.g. Extra Cheese → +50g cheese). */
 function addonRows(
   list: PriceRow[],
@@ -279,7 +321,7 @@ function ProductForm({ draft, onClose, onChange }: { draft: ProductDraft | null;
       }
       return mapped;
     };
-    const sizes = mapRows(draft!.sizes);
+    const sizes = mapRows(draft!.sizes, true);
     const flavours = mapRows(draft!.flavours);
     const addons = mapRows(draft!.addons, true);
     if (!sizes || !flavours || !addons) return;
@@ -322,8 +364,8 @@ function ProductForm({ draft, onClose, onChange }: { draft: ProductDraft | null;
         </div>
         <Field label="Short description"><textarea className={controlClass} value={draft.description} onChange={(event) => onChange({ ...draft, description: event.target.value })} /></Field>
         <ImagePick id={draft.imageId} onPick={(imageId) => onChange({ ...draft, imageId })} />
-        {rows("Sizes / variants (optional)", draft.sizes, (sizes) => onChange({ ...draft, sizes }))}
-        <p className="text-xs text-muted">e.g. Small / Regular / Large, Half / Full, 250 ml / 500 ml — jo bhi aap ke item par lage.</p>
+        {sizeRows(draft.sizes, (sizes) => onChange({ ...draft, sizes }), state.ingredients)}
+        <p className="text-xs text-muted">e.g. 250 ml / 500 ml / 1.5 L. Link each size to the exact stock variant so POS deducts the right bottle.</p>
         {rows("Options (optional)", draft.flavours, (flavours) => onChange({ ...draft, flavours }))}
         <p className="text-xs text-muted">e.g. Flavours, spice level, milk type — upcharge optional.</p>
         {draft.flavours.length > 0 ? (
@@ -333,13 +375,46 @@ function ProductForm({ draft, onClose, onChange }: { draft: ProductDraft | null;
           </label>
         ) : null}
         {addonRows(draft.addons, (addons) => onChange({ ...draft, addons }), state.ingredients)}
-        <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={draft.trackStock} onChange={(event) => onChange({ ...draft, trackStock: event.target.checked })} /> Track finished stock for this item</label>
+        <Field label="Link stock item (optional)">
+          <select
+            className={controlClass}
+            value={draft.linkedStockId ?? ""}
+            onChange={(event) => onChange({ ...draft, linkedStockId: event.target.value || null })}
+          >
+            <option value="">No direct stock link</option>
+            {state.ingredients.filter((i) => i.active).map((ing) => {
+              return <option key={ing.id} value={ing.id}>{ingredientLabel(ing)} ({formatIngredientStock(ing)})</option>;
+            })}
+          </select>
+        </Field>
+        <p className="text-xs text-muted">Used when the item has no size, or as fallback. Size-level stock links above take priority.</p>
+        {draft.type === "drink" && draft.id ? (
+          <div className="grid gap-1">
+            <Button variant="outline" onClick={() => void act(() => pos.linkDrinkStock(draft.id), "Bottle stock linked")}>Create &amp; link bottle stock for each size</Button>
+            <p className="text-xs text-muted">Drinks are counted in bottles. Each size gets its own stock item (for example Pepsi 500ml, Pepsi 1.5L). Safe to press again: nothing is duplicated.</p>
+          </div>
+        ) : null}
+        <label className="grid gap-1 text-sm">
+          <span className="font-medium">Stock tracking</span>
+          <select
+            className="h-10 rounded-xl border border-border bg-surface px-3"
+            value={draft.trackMode ?? "auto"}
+            onChange={(event) => onChange({ ...draft, trackMode: event.target.value === "auto" ? undefined : (event.target.value as "recipe" | "finished" | "none") })}
+          >
+            <option value="auto">Automatic (recipe, or linked stock if set)</option>
+            <option value="recipe">Recipe: uses ingredients from its recipe, per size</option>
+            <option value="finished">Finished stock: deducts a linked stock item</option>
+            <option value="none">Not tracked: never deducts stock</option>
+          </select>
+          <span className="text-xs text-muted">Only one method is used per sale, so stock is never deducted twice.</span>
+        </label>
+        <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={draft.trackStock} onChange={(event) => onChange({ ...draft, trackStock: event.target.checked })} /> Also track product-level finished stock count</label>
         {draft.trackStock ? (
           <div className="grid grid-cols-2 gap-2">
             <Field label="On hand"><input className={controlClass} value={String(draft.stockQty)} onChange={(event) => onChange({ ...draft, stockQty: Number(event.target.value) || 0 })} /></Field>
             <Field label="Low-stock warning"><input className={controlClass} value={String(draft.minStock)} onChange={(event) => onChange({ ...draft, minStock: Number(event.target.value) || 0 })} /></Field>
           </div>
-        ) : <p className="text-xs text-muted">No recipe and no stock tracking means sales will not deduct anything for this item.</p>}
+        ) : <p className="text-xs text-muted">Recipe, size stock link, or product stock link controls what is deducted on sale.</p>}
         <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={draft.active} onChange={(event) => onChange({ ...draft, active: event.target.checked })} /> On the menu</label>
         <div className="flex flex-wrap gap-2">
           <Button onClick={() => void save()}>Save item</Button>

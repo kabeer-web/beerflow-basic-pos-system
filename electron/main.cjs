@@ -140,6 +140,8 @@ function createWindow(url) {
       nodeIntegration: false,
       partition: "persist:beerflowpos",
       spellcheck: false,
+      // In the installed app staff cannot open DevTools and edit the till database by hand.
+      devTools: !app.isPackaged,
     },
   });
   mainWindow.setMenuBarVisibility(false);
@@ -245,6 +247,58 @@ ipcMain.handle("pos:wipe-all-data", async function () {
     app.quit();
   }, 400);
   return result;
+});
+var MAX_AUTO_BACKUPS = 30;
+
+/** Primary copy in Documents (easy for the owner to find, survives an uninstall) + a second copy in app data. */
+function backupDirs() {
+  var dirs = [path.join(app.getPath("userData"), "backups")];
+  try {
+    dirs.unshift(path.join(app.getPath("documents"), "BeerFlow POS Backups"));
+  } catch (_) {}
+  return dirs;
+}
+
+function pruneAutoBackups(dir) {
+  var files = fs
+    .readdirSync(dir)
+    .filter(function (name) {
+      return /-auto-.*\.json$/.test(name);
+    })
+    .map(function (name) {
+      return { name: name, time: fs.statSync(path.join(dir, name)).mtimeMs };
+    })
+    .sort(function (a, b) {
+      return b.time - a.time;
+    });
+  files.slice(MAX_AUTO_BACKUPS).forEach(function (file) {
+    try {
+      fs.unlinkSync(path.join(dir, file.name));
+    } catch (_) {}
+  });
+}
+
+ipcMain.handle("pos:save-backup", function (_e, json, fileName) {
+  if (typeof json !== "string" || json.length < 2) return { ok: false, error: "Nothing to save." };
+  var safe = String(fileName || "beerflow-backup.json").replace(/[^a-zA-Z0-9._-]/g, "_");
+  if (!/\.json$/i.test(safe)) safe += ".json";
+  var saved = [];
+  var errors = [];
+  backupDirs().forEach(function (dir) {
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      // Write to a temp file then rename, so a power cut never leaves a half-written backup.
+      var target = path.join(dir, safe);
+      var temp = target + ".tmp";
+      fs.writeFileSync(temp, json);
+      fs.renameSync(temp, target);
+      pruneAutoBackups(dir);
+      saved.push(target);
+    } catch (err) {
+      errors.push(String(err));
+    }
+  });
+  return saved.length ? { ok: true, path: saved[0], copies: saved.length } : { ok: false, error: errors.join("; ") };
 });
 ipcMain.handle("pos:show-message", async function (_e, title, message) {
   await dialog.showMessageBox({

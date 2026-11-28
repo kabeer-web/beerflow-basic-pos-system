@@ -1,7 +1,13 @@
 import { assertPaisa, businessDate, dateAtNoon, inDateRange, localDate, roundQty, uid } from "./money.ts";
+import { finishedLink, formatRecipeIssues, isExplicitMode, resolveTrackMode, validateCartRecipes } from "./recipe-validation.ts";
+import { exactFlavourRecipe, hasFlavourRecipes, recipeForProduct, resolveVariantId } from "./recipe-resolve.ts";
 import { emptyCart } from "./seed.ts";
+import { isCountUnit } from "./stock-display.ts";
+import { convertUnits, dimensionOf, validatePackRules } from "./units.ts";
 import type {
+  OrderLine,
   AppState,
+  AuditEvent,
   Cart,
   CartLine,
   CartTotals,
@@ -16,8 +22,10 @@ import type {
   PayMethod,
   PricedLine,
   Product,
+  ProductVariant,
   Recipe,
   Result,
+  Role,
   StockMovement,
 } from "./types.ts";
 
@@ -83,80 +91,37 @@ function fail(error: string): Result<never> {
   return { ok: false, error };
 }
 
-/** Normalize common unit spellings to a short canonical key. */
-function canonicalUnit(raw: string): string {
-  const u = raw.trim().toLowerCase().replace(/\./g, "");
-  const aliases: Record<string, string> = {
-    g: "g",
-    gram: "g",
-    grams: "g",
-    kg: "kg",
-    kilo: "kg",
-    kilogram: "kg",
-    kilograms: "kg",
-    ml: "ml",
-    millilitre: "ml",
-    millilitres: "ml",
-    milliliter: "ml",
-    milliliters: "ml",
-    l: "l",
-    lt: "l",
-    litre: "l",
-    liters: "l",
-    liter: "l",
-    litres: "l",
-    pcs: "pcs",
-    pc: "pcs",
-    piece: "pcs",
-    pieces: "pcs",
-    dozen: "dozen",
-    doz: "dozen",
-    packet: "packet",
-    pkt: "packet",
-    pack: "packet",
-    box: "box",
-  };
-  return aliases[u] ?? u;
-}
-
 /**
  * Convert a quantity entered in entryUnit into the ingredient's stored unit.
- * Allowed cross-unit families only:
- *   Mass: g ↔ kg (1 kg = 1000 g)
- *   Volume: ml ↔ l (1 l = 1000 ml)
- *   Count: pcs ↔ dozen (1 dozen = 12 pcs)
- * packet and box only match themselves — never convert to/from pcs or each other.
+ * Delegates to the centralized units engine. Optional packagingFactor allows
+ * pack↔count when the ingredient defines how many pieces are in one pack.
  */
-export function convertToIngredientUnit(qty: number, entryUnit: string, ingredientUnit: string): { qty: number; error?: string } {
-  const from = canonicalUnit(entryUnit);
-  const to = canonicalUnit(ingredientUnit);
-  if (!(qty > 0)) return { qty: 0, error: "Quantity must be greater than zero." };
-  if (from === to) return { qty: roundQty(qty) };
-  // packet / box: only same-unit allowed (already handled above)
-  if (from === "packet" || to === "packet" || from === "box" || to === "box") {
-    return {
-      qty: 0,
-      error: "Packet/box ka conversion nahi ho sakta, stock unit wahi select karo.",
-    };
-  }
-  const mass: Record<string, number> = { g: 1, kg: 1000 };
-  const volume: Record<string, number> = { ml: 1, l: 1000 };
-  const piece: Record<string, number> = { pcs: 1, dozen: 12 };
-  const families = [mass, volume, piece];
-  for (const family of families) {
-    if (from in family && to in family) {
-      return { qty: roundQty((qty * family[from]) / family[to]) };
-    }
-  }
-  return {
-    qty: 0,
-    error: `Cannot convert ${entryUnit} → ${ingredientUnit}. Use matching families only: kg/g, litre/ml, or pcs/dozen.`,
-  };
+export function convertToIngredientUnit(
+  qty: number,
+  entryUnit: string,
+  ingredientUnit: string,
+  packagingFactor?: number | null,
+  packRules?: Ingredient["packRules"],
+): { qty: number; error?: string } {
+  return convertUnits(qty, entryUnit, ingredientUnit, packagingFactor, packRules);
 }
 
-function audit(state: AppState, actor: string, action: string, detail: string) {
-  state.audit.unshift({ id: uid(), at: new Date().toISOString(), actor, action, detail });
-  if (state.audit.length > 400) state.audit.length = 400;
+function audit(
+  state: AppState,
+  actor: string,
+  action: string,
+  detail: string,
+  extra?: Partial<Pick<AuditEvent, "role" | "itemName" | "previousValue" | "newValue" | "quantityChanged" | "orderId" | "reason">>,
+) {
+  // The audit trail is never trimmed: it is the owner's only proof of who did what.
+  state.audit.unshift({
+    id: uid(),
+    at: new Date().toISOString(),
+    actor,
+    action,
+    detail,
+    ...extra,
+  });
 }
 
 export function partyBalance(state: AppState, partyId: string): number {
@@ -170,9 +135,14 @@ export function orderPaid(order: Order): number {
   return order.payments.reduce((sum, payment) => sum + payment.amountPaisa, 0);
 }
 
+export function orderRefunded(order: Order): number {
+  return order.refunds.reduce((sum, refund) => sum + refund.amountPaisa, 0);
+}
+
 export function orderDue(order: Order): number {
   if (order.status !== "completed") return 0;
-  return Math.max(0, order.totalPaisa - orderPaid(order));
+  const netTotal = Math.max(0, order.totalPaisa - orderRefunded(order));
+  return Math.max(0, netTotal - orderPaid(order));
 }
 
 /** Anonymous dues only. Party credit lives on the ledger so it is not counted twice. */
@@ -391,49 +361,12 @@ export function patchCart(state: AppState, cart: Cart): Result<Cart> {
 interface CheckoutInput {
   actorId: string;
   actorName: string;
+  /** Set by the app. A cashier's discount is capped by settings; omitted/owner = no cap. */
+  actorRole?: Role;
+  /** Owner who approved a discount above the cashier limit (recorded in the audit trail). */
+  approvedBy?: string;
   tenders: { method: PayMethod; tenderedPaisa: number }[];
   at?: string;
-}
-
-/**
- * Resolve the recipe for a product + size.
- * Prefer an exact size match. Fall back to a size-less recipe only when no size-specific
- * recipes exist for the product at all. If size-specific recipes exist but the chosen size
- * is missing, return undefined so the caller can surface a validation warning.
- */
-/**
- * Resolve the best recipe for a product configuration.
- * Priority: product+size+flavour > product+size > product+flavour > product only.
- */
-function recipeForProduct(
-  state: AppState,
-  productId: string,
-  sizeName: string | null,
-  flavourName?: string | null,
-): Recipe | undefined {
-  const matches = state.recipes.filter(
-    (r) => r.active && r.productId === productId && !r.isAdjustment && !r.dealId,
-  );
-  if (matches.length === 0) return undefined;
-  if (sizeName && flavourName) {
-    const exact = matches.find(
-      (r) => r.sizeName === sizeName && (r.flavourName ?? null) === flavourName,
-    );
-    if (exact) return exact;
-  }
-  if (sizeName) {
-    const sizeOnly = matches.find((r) => r.sizeName === sizeName && !(r.flavourName));
-    if (sizeOnly) return sizeOnly;
-    const hasAnySized = matches.some((r) => !!r.sizeName);
-    if (hasAnySized) return undefined;
-  }
-  if (flavourName) {
-    const flavOnly = matches.find(
-      (r) => !(r.sizeName) && (r.flavourName ?? null) === flavourName,
-    );
-    if (flavOnly) return flavOnly;
-  }
-  return matches.find((r) => !r.sizeName && !r.flavourName) ?? matches[0];
 }
 
 /** Collect adjustment recipes that match selected modifier option IDs. */
@@ -459,39 +392,43 @@ interface PlannedMove {
   totalCostPaisa: number;
 }
 
-function pushRecipeMoves(state: AppState, recipe: Recipe, times: number, into: PlannedMove[]) {
+/** Planned moves plus any configuration errors found while planning (never swallowed). */
+type MoveList = PlannedMove[] & { errors: string[]; recipeRefs: { recipeId: string; version: number }[] };
+
+function newMoveList(): MoveList {
+  return Object.assign([] as PlannedMove[], { errors: [] as string[], recipeRefs: [] as { recipeId: string; version: number }[] });
+}
+
+function pushMove(state: AppState, ingredientId: string, qty: number, into: MoveList, context: string) {
+  const ingredient = state.ingredients.find((item) => item.id === ingredientId);
+  if (!ingredient) {
+    into.errors.push(`${context}: a stock item it uses was removed. Fix the recipe before selling.`);
+    return;
+  }
+  const unit = ingredient.avgCostPaisa;
+  into.push({
+    ingredientId: ingredient.id,
+    productId: null,
+    qty,
+    unitCostPaisa: unit,
+    totalCostPaisa: Math.round(Math.abs(qty) * unit),
+  });
+}
+
+function pushRecipeMoves(state: AppState, recipe: Recipe, times: number, into: MoveList, context = "A recipe") {
+  into.recipeRefs.push({ recipeId: recipe.id, version: recipe.version ?? 1 });
   for (const line of recipe.lines) {
-    const ingredient = state.ingredients.find((item) => item.id === line.ingredientId);
-    if (!ingredient) continue;
-    const qty = -roundQty(line.qty * times);
-    const unit = ingredient.avgCostPaisa;
-    into.push({
-      ingredientId: ingredient.id,
-      productId: null,
-      qty,
-      unitCostPaisa: unit,
-      totalCostPaisa: Math.round(Math.abs(qty) * unit),
-    });
+    pushMove(state, line.ingredientId, -roundQty(line.qty * times), into, context);
   }
 }
 
 /** Deduct extra ingredient quantities linked to selected add-ons (e.g. Extra Cheese +50g). */
-function pushAddonMoves(state: AppState, product: Product | undefined, addonIds: string[] | undefined, times: number, into: PlannedMove[]) {
+function pushAddonMoves(state: AppState, product: Product | undefined, addonIds: string[] | undefined, times: number, into: MoveList) {
   if (!product || !addonIds?.length) return;
-  for (const addonId of addonIds) {
+  for (const addonId of new Set(addonIds)) {
     const addon = product.addons.find((item) => item.id === addonId);
     if (!addon?.ingredientId || !(addon.extraQty && addon.extraQty > 0)) continue;
-    const ingredient = state.ingredients.find((item) => item.id === addon.ingredientId);
-    if (!ingredient) continue;
-    const qty = -roundQty(addon.extraQty * times);
-    const unit = ingredient.avgCostPaisa;
-    into.push({
-      ingredientId: ingredient.id,
-      productId: null,
-      qty,
-      unitCostPaisa: unit,
-      totalCostPaisa: Math.round(Math.abs(qty) * unit),
-    });
+    pushMove(state, addon.ingredientId, -roundQty(addon.extraQty * times), into, `${product.name} · ${addon.name}`);
   }
 }
 
@@ -501,19 +438,21 @@ function selectedModifierOptionIds(config: LineConfig): string[] {
   for (const sel of config.modifierSelections ?? []) {
     ids.push(...sel.optionIds);
   }
-  return ids;
+  return [...new Set(ids)];
 }
 
 /**
  * Apply ingredient additions / removals coming from selected modifier options
  * and from legacy addons that carry ingredientId + extraQty.
+ * Also applies qtyMultiplier against base recipe lines for the matched ingredient.
  */
 function pushModifierAndAddonMoves(
   state: AppState,
   product: Product | undefined,
   config: LineConfig,
   times: number,
-  into: PlannedMove[],
+  into: MoveList,
+  baseRecipe?: Recipe,
 ) {
   if (!product) return;
   pushAddonMoves(state, product, config.addonIds, times, into);
@@ -522,124 +461,105 @@ function pushModifierAndAddonMoves(
   for (const group of product.modifierGroups ?? []) {
     for (const opt of group.options) {
       if (!optionIds.includes(opt.id)) continue;
+      const context = `${product.name} · ${opt.name}`;
       if (opt.ingredientId && opt.ingredientQty) {
-        const ingredient = state.ingredients.find((i) => i.id === opt.ingredientId);
-        if (!ingredient) continue;
-        const qty = -roundQty(opt.ingredientQty * times);
-        const unit = ingredient.avgCostPaisa;
-        into.push({
-          ingredientId: ingredient.id,
-          productId: null,
-          qty,
-          unitCostPaisa: unit,
-          totalCostPaisa: Math.round(Math.abs(qty) * unit),
-        });
+        pushMove(state, opt.ingredientId, -roundQty(opt.ingredientQty * times), into, context);
+      }
+      // qtyMultiplier: extra (mult-1)× of the base recipe quantity for that ingredient
+      if (opt.ingredientId && opt.qtyMultiplier && opt.qtyMultiplier !== 1 && baseRecipe) {
+        const baseLine = baseRecipe.lines.find((l) => l.ingredientId === opt.ingredientId);
+        if (!baseLine || !(baseLine.qty > 0)) continue;
+        const extraFactor = opt.qtyMultiplier - 1;
+        if (extraFactor === 0) continue;
+        pushMove(state, opt.ingredientId, -roundQty(baseLine.qty * extraFactor * times), into, context);
       }
     }
   }
   for (const adj of adjustmentRecipesFor(state, product.id, optionIds)) {
-    pushRecipeMoves(state, adj, times, into);
+    pushRecipeMoves(state, adj, times, into, `${product.name} adjustment`);
   }
 }
 
 /**
- * Resolve and apply recipes for a single product line, correctly handling
- * half-and-half flavour splitting and size / flavour specificity.
+ * Plan stock for ONE product line according to its single tracking mode.
+ *   none     → nothing
+ *   recipe   → exact variant recipe only (half-and-half: base once + each flavour at 0.5×)
+ *   finished → exact mapped stock item only
+ * Modifier / add-on ingredients apply in recipe and finished modes.
+ * Returns true when the line is intentionally or fully covered.
  */
 function consumeProductLine(
   state: AppState,
   product: Product | undefined,
   config: LineConfig,
   times: number,
-  into: PlannedMove[],
+  into: MoveList,
 ): boolean {
   if (!product) return false;
   const sizeName = config.sizeName ?? null;
-  const flavours = config.flavours ?? [];
-  let covered = false;
+  const variantId = resolveVariantId(product, config);
+  const mode = resolveTrackMode(product, sizeName, state, variantId);
+  const label = `${product.name}${sizeName ? ` (${sizeName})` : ""}`;
 
-  if (flavours.length === 2 && product.halfAndHalf) {
-    const base = recipeForProduct(state, product.id, sizeName, null);
-    if (base) {
-      pushRecipeMoves(state, base, times, into);
-      covered = true;
-    }
-    for (const flavour of flavours) {
-      const flavRecipe = recipeForProduct(state, product.id, sizeName, flavour);
-      if (flavRecipe && flavRecipe !== base) {
-        pushRecipeMoves(state, flavRecipe, times * 0.5, into);
+  // Explicit "Not tracked" consumes nothing at all.
+  if (mode === "none" && isExplicitMode(product, sizeName, variantId)) return true;
+
+  let covered = false;
+  let primaryRecipe: Recipe | undefined;
+
+  if (mode === "recipe") {
+    const flavours = config.flavours ?? [];
+    if (flavours.length === 2 && product.halfAndHalf) {
+      const base = recipeForProduct(state, product.id, sizeName, null, variantId);
+      primaryRecipe = base;
+      if (base) {
+        pushRecipeMoves(state, base, times, into, label);
+        covered = true;
+      }
+      if (hasFlavourRecipes(state, product.id, sizeName, variantId)) {
+        for (const flavour of flavours) {
+          const fr = exactFlavourRecipe(state, product.id, sizeName, flavour, variantId);
+          if (!fr) {
+            into.errors.push(`${label}: the “${flavour}” half has no recipe for this size.`);
+            continue;
+          }
+          pushRecipeMoves(state, fr, times * 0.5, into, label);
+          covered = true;
+        }
+      }
+    } else {
+      const recipe = recipeForProduct(state, product.id, sizeName, flavours[0] ?? null, variantId);
+      primaryRecipe = recipe;
+      if (recipe) {
+        pushRecipeMoves(state, recipe, times, into, label);
         covered = true;
       }
     }
-  } else if (flavours.length === 1) {
-    const recipe = recipeForProduct(state, product.id, sizeName, flavours[0]);
-    if (recipe) {
-      pushRecipeMoves(state, recipe, times, into);
-      covered = true;
-    }
-  } else {
-    const recipe = recipeForProduct(state, product.id, sizeName, null);
-    if (recipe) {
-      pushRecipeMoves(state, recipe, times, into);
+  } else if (mode === "finished") {
+    const link = finishedLink(product, sizeName, variantId);
+    if (link.ingredientId) {
+      const ingredient = state.ingredients.find((i) => i.id === link.ingredientId && i.active !== false);
+      if (!ingredient) {
+        into.errors.push(`${label}: its linked stock item is missing or archived.`);
+      } else {
+        pushMove(state, ingredient.id, -roundQty(times * link.perUnit), into, label);
+        covered = true;
+      }
+    } else if (product.trackStock) {
+      const unit = product.costPricePaisa ?? 0;
+      into.push({ ingredientId: null, productId: product.id, qty: -times, unitCostPaisa: unit, totalCostPaisa: unit * times });
       covered = true;
     }
   }
 
-  pushModifierAndAddonMoves(state, product, config, times, into);
-
-  if (!covered && product.trackStock) {
-    const unit = product.costPricePaisa ?? 0;
-    into.push({
-      ingredientId: null,
-      productId: product.id,
-      qty: -times,
-      unitCostPaisa: unit,
-      totalCostPaisa: unit * times,
-    });
-    covered = true;
-  }
+  const before = into.length;
+  pushModifierAndAddonMoves(state, product, config, times, into, primaryRecipe);
+  // Auto-detected "none" (nothing configured): only modifier / add-on ingredients can cover the line.
+  if (mode === "none" && into.length > before) covered = true;
   return covered;
 }
 
-function planConsumption(state: AppState, lines: PricedLine[]): { moves: PlannedMove[]; cogs: number; partial: boolean } {
-  const moves: PlannedMove[] = [];
-  let cogs = 0;
-  let partial = false;
-  for (const priced of lines) {
-    const times = priced.line.qty;
-    if (priced.line.kind === "deal") {
-      const recipe = state.recipes.find((item) => item.active && item.dealId === priced.line.refId && !item.isAdjustment);
-      if (recipe) {
-        pushRecipeMoves(state, recipe, times, moves);
-        for (const addonId of priced.line.config.addonIds ?? []) {
-          for (const product of state.products) {
-            if (product.addons.some((a) => a.id === addonId && a.ingredientId && a.extraQty)) {
-              pushAddonMoves(state, product, [addonId], times, moves);
-              break;
-            }
-          }
-        }
-        continue;
-      }
-      let covered = false;
-      for (const pick of priced.line.config.picks ?? []) {
-        const product = productById(state, pick.productId);
-        const portion = times * Math.max(1, pick.qty);
-        const pickConfig: LineConfig = {
-          sizeName: pick.sizeName ?? undefined,
-          flavours: pick.flavour ? [pick.flavour] : undefined,
-          addonIds: priced.line.config.addonIds,
-          modifierSelections: priced.line.config.modifierSelections,
-        };
-        if (consumeProductLine(state, product, pickConfig, portion, moves)) covered = true;
-      }
-      if (!covered) partial = true;
-      continue;
-    }
-    const product = productById(state, priced.line.refId);
-    const covered = consumeProductLine(state, product, priced.line.config, times, moves);
-    if (!covered) partial = true;
-  }
+function aggregateMoves(moves: PlannedMove[]): PlannedMove[] {
   const aggregated = new Map<string, PlannedMove>();
   for (const move of moves) {
     const key = `${move.ingredientId ?? ""}|${move.productId ?? ""}|${move.unitCostPaisa}`;
@@ -651,38 +571,107 @@ function planConsumption(state: AppState, lines: PricedLine[]): { moves: Planned
       aggregated.set(key, { ...move });
     }
   }
-  const finalMoves = [...aggregated.values()];
-  for (const move of finalMoves) cogs += move.totalCostPaisa;
-  return { moves: finalMoves, cogs, partial };
+  return [...aggregated.values()];
 }
-function applyMove(state: AppState, move: Omit<StockMovement, "id">) {
-  state.stockMovements.push({ ...move, id: uid() });
+
+/** Plan one cart line (product or deal). Deals consume EVERY component's own recipe / stock link. */
+function planLine(state: AppState, priced: PricedLine, into: MoveList): boolean {
+  const times = priced.line.qty;
+  if (priced.line.kind === "deal") {
+    let covered = false;
+    // Optional deal-level recipe = extra items only (e.g. box, free sauce). Components are still consumed.
+    const dealRecipe = state.recipes.find((item) => item.active && item.dealId === priced.line.refId && !item.isAdjustment);
+    if (dealRecipe) {
+      pushRecipeMoves(state, dealRecipe, times, into, "Deal extras");
+      covered = true;
+    }
+    const picks = priced.line.config.picks ?? [];
+    for (const pick of picks) {
+      const product = productById(state, pick.productId);
+      const portion = times * Math.max(1, pick.qty);
+      const pickConfig: LineConfig = {
+        sizeName: pick.sizeName ?? undefined,
+        flavours: pick.flavour ? [pick.flavour] : undefined,
+      };
+      if (consumeProductLine(state, product, pickConfig, portion, into)) covered = true;
+    }
+    // Deal-level extras that carry stock (add-ons chosen on the deal line)
+    for (const addonId of new Set(priced.line.config.addonIds ?? [])) {
+      for (const product of state.products) {
+        if (product.addons.some((a) => a.id === addonId && a.ingredientId && a.extraQty)) {
+          pushAddonMoves(state, product, [addonId], times, into);
+          break;
+        }
+      }
+    }
+    return covered;
+  }
+  const product = productById(state, priced.line.refId);
+  return consumeProductLine(state, product, priced.line.config, times, into);
+}
+
+interface LinePlan {
+  lineKey: string;
+  moves: PlannedMove[];
+  recipeRefs: { recipeId: string; version: number }[];
+}
+
+function planConsumption(
+  state: AppState,
+  lines: PricedLine[],
+): { moves: PlannedMove[]; cogs: number; partial: boolean; errors: string[]; perLine: LinePlan[] } {
+  const all: PlannedMove[] = [];
+  const errors: string[] = [];
+  const perLine: LinePlan[] = [];
+  let partial = false;
+  for (const priced of lines) {
+    const list = newMoveList();
+    const covered = planLine(state, priced, list);
+    if (!covered) partial = true;
+    errors.push(...list.errors);
+    const own = aggregateMoves(list);
+    perLine.push({ lineKey: priced.line.key, moves: own, recipeRefs: list.recipeRefs });
+    all.push(...list);
+  }
+  const finalMoves = aggregateMoves(all);
+  const cogs = finalMoves.reduce((sum, move) => sum + move.totalCostPaisa, 0);
+  return { moves: finalMoves, cogs, partial, errors: [...new Set(errors)], perLine };
+}
+
+function applyMove(state: AppState, move: Omit<StockMovement, "id">): string {
+  const id = uid();
+  let balanceAfter: number | null = null;
+  let balanceBefore: number | null = null;
   if (move.ingredientId) {
     const ingredient = state.ingredients.find((item) => item.id === move.ingredientId);
-    if (!ingredient) return;
-    if (move.type === "purchase" && move.qty > 0) {
-      // Weighted average costing — keep fractional precision (e.g. 4.5 paisa/g).
-      // newAvg = (max(existingQty,0) * avgCost + purchaseValue) / (max(existingQty,0) + purchaseQty)
-      // Negative stock treated as zero quantity for the value pool.
-      // Old integer avgCostPaisa values remain valid (backward compatible).
-      const baseQty = Math.max(ingredient.stockQty, 0);
-      const purchaseQty = move.qty;
-      const nextQty = roundQty(ingredient.stockQty + purchaseQty);
-      const valuePool = baseQty * ingredient.avgCostPaisa + move.totalCostPaisa;
-      const denom = baseQty + purchaseQty;
-      if (denom > 0) {
-        ingredient.avgCostPaisa = valuePool / denom;
+    if (ingredient) {
+      balanceBefore = ingredient.stockQty;
+      if ((move.type === "purchase" || move.type === "opening") && move.qty > 0) {
+        // Weighted average costing — fractional precision kept (e.g. 4.5 paisa/g).
+        // Negative stock counts as zero in the value pool.
+        const baseQty = Math.max(ingredient.stockQty, 0);
+        const purchaseQty = move.qty;
+        const valuePool = baseQty * ingredient.avgCostPaisa + move.totalCostPaisa;
+        const denom = baseQty + purchaseQty;
+        if (denom > 0) ingredient.avgCostPaisa = valuePool / denom;
+        ingredient.stockQty = roundQty(ingredient.stockQty + purchaseQty);
+      } else {
+        // Wastage, sale, adjustment, return: quantity changes, average cost is preserved.
+        ingredient.stockQty = roundQty(ingredient.stockQty + move.qty);
       }
-      ingredient.stockQty = nextQty;
-      return;
+      balanceAfter = ingredient.stockQty;
     }
-    // Wastage, sale, adjustment, return: quantity changes, average cost is preserved.
-    ingredient.stockQty = roundQty(ingredient.stockQty + move.qty);
   }
   if (move.productId) {
     const product = productById(state, move.productId);
-    if (product) product.stockQty = roundQty(product.stockQty + move.qty);
+    if (product) {
+      balanceBefore = product.stockQty;
+      product.stockQty = roundQty(product.stockQty + move.qty);
+      balanceAfter = product.stockQty;
+    }
   }
+  state.stockMovements.push({ ...move, id, balanceAfter, balanceBefore });
+  return id;
 }
 
 function stockWouldGoNegative(state: AppState, moves: PlannedMove[]): string | null {
@@ -725,6 +714,17 @@ export function checkout(state: AppState, input: CheckoutInput): Result<{ orderI
   if (state.cart.discountPaisa > totals.subtotalPaisa) return fail("Discount is larger than the subtotal.");
   const discountError = assertPaisa(state.cart.discountPaisa, "Discount");
   if (discountError) return fail(discountError);
+  if (input.actorRole === "cashier" && state.cart.discountPaisa > 0) {
+    const maxPercent = Math.max(0, Math.min(100, state.settings.cashierMaxDiscountPercent ?? 100));
+    // integer maths: discount/subtotal > maxPercent/100
+    if (state.cart.discountPaisa * 100 > totals.subtotalPaisa * maxPercent) {
+      return fail(`Discount is above ${maxPercent}%. The owner must approve a bigger discount.`);
+    }
+  }
+  const saleDay = businessDate(input.at ?? new Date().toISOString());
+  if (isDayClosed(state, saleDay)) {
+    return fail(`Day ${saleDay} is already closed. The owner must reopen the day before more sales.`);
+  }
   if (state.cart.channel === "delivery" && !state.cart.phone.trim()) {
     return fail("Delivery needs a phone number.");
   }
@@ -756,7 +756,14 @@ export function checkout(state: AppState, input: CheckoutInput): Result<{ orderI
     if (!party || party.kind !== "sale") return fail("Put unpaid bills on a customer credit party, not a supplier.");
   }
 
+  // Mandatory recipe / inventory integrity gate (business layer — not UI-only).
+  const recipeGate = validateCartRecipes(state, totals.lines);
+  if (!recipeGate.ok) {
+    return fail(formatRecipeIssues(recipeGate.issues));
+  }
+
   const planned = planConsumption(state, totals.lines);
+  if (planned.errors.length) return fail(planned.errors.slice(0, 4).join(" "));
   if (state.settings.blockNegativeStock) {
     const blocked = stockWouldGoNegative(state, planned.moves);
     if (blocked) return fail(blocked);
@@ -815,8 +822,12 @@ export function checkout(state: AppState, input: CheckoutInput): Result<{ orderI
     totalPaisa: totals.totalPaisa,
     cogsPaisa: planned.cogs,
     cogsPartial: planned.partial,
-    items: totals.lines.map((priced) => ({
+    items: totals.lines.map((priced) => {
+      const own = planned.perLine.find((entry) => entry.lineKey === priced.line.key);
+      return {
       id: uid(),
+      consumption: (own?.moves ?? []).map((m) => ({ ...m })),
+      recipeRefs: own?.recipeRefs ?? [],
       kind: priced.line.kind,
       refId: priced.line.refId,
       name: priced.name,
@@ -826,7 +837,8 @@ export function checkout(state: AppState, input: CheckoutInput): Result<{ orderI
       notes: priced.line.notes,
       detail: priced.detail,
       config: priced.line.config,
-    })),
+    };
+    }),
     payments,
     refunds: [],
     cashierId: input.actorId,
@@ -836,6 +848,7 @@ export function checkout(state: AppState, input: CheckoutInput): Result<{ orderI
     cancelledAt: null,
   };
   next.orders.push(order);
+  const deductionParts: string[] = [];
   for (const move of planned.moves) {
     applyMove(next, {
       at,
@@ -849,7 +862,15 @@ export function checkout(state: AppState, input: CheckoutInput): Result<{ orderI
       partyId: null,
       orderId,
       reason: `Sale ${number}`,
+      actor: input.actorName,
     });
+    const ing = move.ingredientId ? next.ingredients.find((i) => i.id === move.ingredientId) : null;
+    const prod = move.productId ? next.products.find((p) => p.id === move.productId) : null;
+    const name = ing
+      ? [ing.brand, ing.name, ing.sizeLabel].filter(Boolean).join(" · ") || ing.name
+      : prod?.name ?? "Item";
+    const unit = ing?.unit ?? "";
+    deductionParts.push(`${name}: ${move.qty} ${unit}`.trim());
   }
   if (order.onAccountPaisa > 0 && order.partyId) {
     next.ledger.push({
@@ -866,7 +887,25 @@ export function checkout(state: AppState, input: CheckoutInput): Result<{ orderI
       reversed: false,
     });
   }
-  audit(next, input.actorName, "sale", `${number} · ${order.totalPaisa}`);
+  // Primary sale audit — action must stay "sale" so till approval / recovery tests and reports find it.
+  // Approver is the real owner displayName from resolveApproval (never a hardcoded "Owner").
+  const saleDetail = input.approvedBy
+    ? `${number} · ${order.totalPaisa} · approved by ${input.approvedBy}`
+    : `${number} · ${order.totalPaisa}`;
+  audit(next, input.actorName, "sale", saleDetail, {
+    orderId,
+    itemName: order.items.map((i) => i.name).slice(0, 3).join(", "),
+    reason: input.approvedBy ? `Discount approved by ${input.approvedBy}` : "POS Sale",
+    role: input.actorRole,
+  });
+  if (deductionParts.length > 0) {
+    audit(next, input.actorName, "Stock Deducted Automatically", `Order ${number} · ${deductionParts.slice(0, 6).join("; ")}${input.approvedBy ? ` · approved by ${input.approvedBy}` : ""}`, {
+      orderId,
+      itemName: order.items.map((i) => i.name).slice(0, 3).join(", "),
+      quantityChanged: deductionParts.slice(0, 6).join("; "),
+      reason: "POS Sale",
+    });
+  }
   next.cart = emptyCart();
   return { ok: true, state: next, value: { orderId, changePaisa: change, duplicate: false } };
 }
@@ -881,6 +920,8 @@ export function collectOrderPayment(
   const error = assertPaisa(amountPaisa, "Payment");
   if (error) return fail(error);
   if (amountPaisa === 0) return fail("Enter an amount.");
+  const payDay = businessDate();
+  if (isDayClosed(state, payDay)) return fail(`Day ${payDay} is already closed. The owner must reopen it first.`);
   const next = structuredClone(state);
   const order = next.orders.find((item) => item.id === orderId);
   if (!order || order.status !== "completed") return fail("That bill can't take a payment.");
@@ -892,9 +933,97 @@ export function collectOrderPayment(
   return { ok: true, state: next, value: order.id };
 }
 
-export function cancelOrder(state: AppState, orderId: string, reason: string, actor: string): Result<string> {
+
+const moveKey = (m: { ingredientId: string | null; productId: string | null }) => `${m.ingredientId ?? ""}|${m.productId ?? ""}`;
+
+/** Restore whatever stock of an order has been sold but not yet reversed. Idempotent. */
+function reverseOutstandingSale(next: AppState, orderId: string, at: string, reason: string, actor: string) {
+  const sales = next.stockMovements.filter((m) => m.orderId === orderId && m.type === "sale");
+  const pending = new Map<string, number>();
+  for (const sale of sales) pending.set(moveKey(sale), roundQty((pending.get(moveKey(sale)) ?? 0) - sale.qty));
+  for (const rev of next.stockMovements.filter((m) => m.orderId === orderId && m.type === "reversal")) {
+    pending.set(moveKey(rev), roundQty((pending.get(moveKey(rev)) ?? 0) - rev.qty));
+  }
+  for (const sale of sales) {
+    const key = moveKey(sale);
+    const want = -sale.qty;
+    const take = Math.min(want, pending.get(key) ?? 0);
+    if (!(take > 0.0000001)) continue;
+    pending.set(key, roundQty((pending.get(key) ?? 0) - take));
+    applyMove(next, {
+      at,
+      ingredientId: sale.ingredientId,
+      productId: sale.productId,
+      type: "reversal",
+      qty: roundQty(take),
+      unitCostPaisa: sale.unitCostPaisa,
+      totalCostPaisa: Math.round((sale.totalCostPaisa * take) / want),
+      method: "none",
+      partyId: null,
+      orderId,
+      reason,
+      reversalOf: sale.id,
+      actor,
+    });
+  }
+}
+
+/**
+ * Restore the stock of voided units from the line's ORIGINAL consumption snapshot.
+ * Cumulative maths guarantees that voiding every unit restores the exact original total.
+ */
+function restoreFromSnapshot(
+  next: AppState,
+  order: Order,
+  line: OrderLine,
+  qtyBefore: number,
+  qtyAfter: number,
+  at: string,
+  reason: string,
+  actor: string,
+): number {
+  let costBack = 0;
+  for (const entry of line.consumption ?? []) {
+    const cum = (k: number) => roundQty((-entry.qty * k) / line.qty);
+    const delta = roundQty(cum(qtyAfter) - cum(qtyBefore));
+    if (!(delta > 0)) continue;
+    const original = next.stockMovements.find(
+      (m) => m.orderId === order.id && m.type === "sale" && moveKey(m) === moveKey(entry) && m.unitCostPaisa === entry.unitCostPaisa,
+    );
+    const total = Math.round(delta * entry.unitCostPaisa);
+    costBack += total;
+    applyMove(next, {
+      at,
+      ingredientId: entry.ingredientId,
+      productId: entry.productId,
+      type: "reversal",
+      qty: delta,
+      unitCostPaisa: entry.unitCostPaisa,
+      totalCostPaisa: total,
+      method: "none",
+      partyId: null,
+      orderId: order.id,
+      reason,
+      reversalOf: original?.id ?? null,
+      lineId: line.id,
+      actor,
+    });
+  }
+  return costBack;
+}
+
+export function cancelOrder(
+  state: AppState,
+  orderId: string,
+  reason: string,
+  actor: string,
+  actorRole?: Role,
+): Result<string> {
   const clean = reason.trim();
   if (clean.length < 3) return fail("Say why this bill is being cancelled.");
+  if (actorRole === "cashier" && state.settings.cashierCanCancel === false) {
+    return fail("Only the owner can cancel a bill. Ask the owner to approve it.");
+  }
   const next = structuredClone(state);
   const order = next.orders.find((item) => item.id === orderId);
   if (!order) return fail("Bill not found.");
@@ -904,46 +1033,328 @@ export function cancelOrder(state: AppState, orderId: string, reason: string, ac
     return fail(`Day ${orderDay} is closed. Reopen the day first (owner) before cancelling this bill.`);
   }
   const at = new Date().toISOString();
+  const wasOpen = order.status === "open";
   order.status = "cancelled";
   order.cancelReason = clean;
   order.cancelledAt = at;
-  for (const payment of order.payments) {
-    order.refunds.push({ id: uid(), method: payment.method, amountPaisa: payment.amountPaisa, at });
+  // Open tickets never took payment or stock — just close them.
+  if (!wasOpen) {
+    // Refund only what has not already been refunded by earlier partial voids.
+    let outstanding =
+      order.payments.reduce((sum, payment) => sum + payment.amountPaisa, 0) -
+      order.refunds.reduce((sum, refund) => sum + refund.amountPaisa, 0);
+    for (const payment of order.payments) {
+      const give = Math.min(payment.amountPaisa, Math.max(0, outstanding));
+      if (give <= 0) continue;
+      order.refunds.push({ id: uid(), method: payment.method, amountPaisa: give, at });
+      outstanding -= give;
+    }
+    // Restore exactly what is still outstanding from THIS order's sale movements
+    // (sold minus anything already restored by earlier line voids). Never uses the current recipe.
+    reverseOutstandingSale(next, order.id, at, `Cancel ${order.number}: ${clean}`, actor);
+    for (const entry of next.ledger.filter((item) => item.orderId === order.id && !item.reversed)) {
+      entry.reversed = true;
+      next.ledger.push({
+        id: uid(),
+        partyId: entry.partyId,
+        at,
+        type: "refund",
+        direction: entry.direction === "increase" ? "decrease" : "increase",
+        amountPaisa: entry.amountPaisa,
+        method: "none",
+        description: `Reversal of ${order.number}`,
+        orderId: order.id,
+        reversalOf: entry.id,
+        reversed: false,
+      });
+    }
   }
-  const sales = next.stockMovements.filter((move) => move.orderId === order.id && move.type === "sale");
-  for (const move of sales) {
-    applyMove(next, {
-      at,
-      ingredientId: move.ingredientId,
-      productId: move.productId,
-      type: "reversal",
-      qty: -move.qty,
-      unitCostPaisa: move.unitCostPaisa,
-      totalCostPaisa: move.totalCostPaisa,
-      method: "none",
-      partyId: null,
+  audit(
+    next,
+    actor,
+    wasOpen ? "Open ticket cancelled" : "Order cancelled — stock restored",
+    `${order.number}: ${clean}`,
+    {
       orderId: order.id,
-      reason: `Cancel ${order.number}: ${clean}`,
-    });
-  }
-  for (const entry of next.ledger.filter((item) => item.orderId === order.id && !item.reversed)) {
-    entry.reversed = true;
-    next.ledger.push({
-      id: uid(),
-      partyId: entry.partyId,
-      at,
-      type: "refund",
-      direction: entry.direction === "increase" ? "decrease" : "increase",
-      amountPaisa: entry.amountPaisa,
-      method: "none",
-      description: `Reversal of ${order.number}`,
-      orderId: order.id,
-      reversalOf: entry.id,
-      reversed: false,
-    });
-  }
-  audit(next, actor, "cancel", `${order.number}: ${clean}`);
+      itemName: order.items.map((i) => i.name).slice(0, 3).join(", "),
+      reason: clean,
+    },
+  );
   return { ok: true, state: next, value: order.id };
+}
+
+/**
+ * Park the current cart as an open ticket (dine-in table / hold).
+ * No payment, no stock deduction, not counted in sales until settled.
+ */
+export function parkOrder(
+  state: AppState,
+  input: { actorId: string; actorName: string; existingOrderId?: string | null },
+): Result<string> {
+  const totals = cartTotals(state);
+  if (totals.error) return fail(totals.error);
+  if (totals.lines.length === 0) return fail("The cart is empty.");
+  const saleDay = businessDate();
+  if (isDayClosed(state, saleDay)) {
+    return fail(`Day ${saleDay} is already closed. The owner must reopen the day first.`);
+  }
+  const next = structuredClone(state);
+  const at = new Date().toISOString();
+  const items = totals.lines.map((priced) => ({
+    id: uid(),
+    kind: priced.line.kind,
+    refId: priced.line.refId,
+    name: priced.name,
+    qty: priced.line.qty,
+    unitPricePaisa: priced.unitPricePaisa,
+    lineTotalPaisa: priced.lineTotalPaisa,
+    notes: priced.line.notes,
+    detail: priced.detail,
+    config: priced.line.config,
+    voidedQty: 0,
+  }));
+
+  if (input.existingOrderId) {
+    const order = next.orders.find((o) => o.id === input.existingOrderId);
+    if (!order) return fail("Open ticket not found.");
+    if (order.status !== "open") return fail("Only an open ticket can be updated this way.");
+    order.items = items;
+    order.subtotalPaisa = totals.subtotalPaisa;
+    order.discountPaisa = totals.discountPaisa;
+    order.deliveryChargePaisa = totals.deliveryChargePaisa;
+    order.taxPaisa = totals.taxPaisa;
+    order.totalPaisa = totals.totalPaisa;
+    order.channel = next.cart.channel;
+    order.tableNo = next.cart.tableNo.trim();
+    order.customerName = next.cart.customerName.trim();
+    order.phone = next.cart.phone.trim();
+    order.address = next.cart.address.trim();
+    order.notes = next.cart.notes.trim();
+    order.partyId = next.cart.partyId;
+    order.updatedAt = at;
+    order.cashierId = input.actorId;
+    order.cashierName = input.actorName;
+    next.cart = emptyCart();
+    audit(next, input.actorName, "Open ticket updated", `${order.number} · ${order.tableNo || "no table"}`);
+    return { ok: true, state: next, value: order.id };
+  }
+
+  const orderId = uid();
+  const number = `PP-${String(next.meta.nextOrder).padStart(4, "0")}`;
+  next.meta.nextOrder += 1;
+  next.orders.push({
+    id: orderId,
+    number,
+    createdAt: at,
+    updatedAt: at,
+    settledAt: null,
+    status: "open",
+    channel: next.cart.channel,
+    tableNo: next.cart.tableNo.trim(),
+    customerId: next.cart.customerId,
+    customerName: next.cart.customerName.trim(),
+    phone: next.cart.phone.trim(),
+    address: next.cart.address.trim(),
+    notes: next.cart.notes.trim(),
+    partyId: next.cart.partyId,
+    onAccountPaisa: 0,
+    subtotalPaisa: totals.subtotalPaisa,
+    discountPaisa: totals.discountPaisa,
+    deliveryChargePaisa: totals.deliveryChargePaisa,
+    taxPaisa: totals.taxPaisa,
+    totalPaisa: totals.totalPaisa,
+    cogsPaisa: 0,
+    cogsPartial: false,
+    items,
+    payments: [],
+    refunds: [],
+    cashierId: input.actorId,
+    cashierName: input.actorName,
+    idempotencyKey: next.cart.idempotencyKey || uid(),
+    cancelReason: "",
+    cancelledAt: null,
+  });
+  next.cart = emptyCart();
+  audit(next, input.actorName, "Open ticket parked", `${number} · ${next.orders.at(-1)?.tableNo || "no table"}`);
+  return { ok: true, state: next, value: orderId };
+}
+
+/** Load an open ticket back into the cart for editing. */
+export function loadOpenOrderToCart(state: AppState, orderId: string): Result<string> {
+  const next = structuredClone(state);
+  const order = next.orders.find((o) => o.id === orderId);
+  if (!order) return fail("Ticket not found.");
+  if (order.status !== "open") return fail("Only open tickets can be loaded into the cart.");
+  if (next.cart.lines.length > 0) return fail("Clear or park the current cart first.");
+  next.cart = {
+    lines: order.items.map((item) => ({
+      key: uid(),
+      kind: item.kind,
+      refId: item.refId,
+      qty: item.qty,
+      notes: item.notes,
+      config: item.config,
+    })),
+    channel: order.channel,
+    tableNo: order.tableNo,
+    customerId: order.customerId,
+    customerName: order.customerName,
+    phone: order.phone,
+    address: order.address,
+    notes: order.notes,
+    discountPaisa: order.discountPaisa,
+    deliveryChargePaisa: order.deliveryChargePaisa,
+    partyId: order.partyId,
+    idempotencyKey: order.idempotencyKey || uid(),
+  };
+  // Remove open shell — will be re-parked or settled as a new completion from cart
+  order.status = "cancelled";
+  order.cancelReason = "Merged back into cart for editing";
+  order.cancelledAt = new Date().toISOString();
+  audit(next, "system", "Open ticket loaded to cart", order.number, { orderId: order.id });
+  return { ok: true, state: next, value: order.id };
+}
+
+/**
+ * Void part of a completed order: restore stock for those lines, record refund.
+ * Does not require cancelling the whole bill.
+ */
+export function voidOrderLines(
+  state: AppState,
+  input: {
+    orderId: string;
+    lines: { lineId: string; qty: number }[];
+    method: PayMethod;
+    reason: string;
+    actor: string;
+    actorRole?: Role;
+  },
+): Result<{ refundPaisa: number }> {
+  const clean = input.reason.trim();
+  if (clean.length < 3) return fail("Say why items are being voided.");
+  if (input.actorRole === "cashier" && state.settings.cashierCanCancel === false) {
+    return fail("Only the owner can void items. Ask the owner to approve it.");
+  }
+  const next = structuredClone(state);
+  const order = next.orders.find((o) => o.id === input.orderId);
+  if (!order) return fail("Bill not found.");
+  if (order.status !== "completed") return fail("Only a completed bill can have line voids.");
+  const orderDay = localDate(order.createdAt);
+  if (isDayClosed(state, orderDay)) {
+    return fail(`Day ${orderDay} is closed. Reopen the day first before voiding items.`);
+  }
+
+  let refundPaisa = 0;
+  const at = new Date().toISOString();
+  const voidPriced: PricedLine[] = [];
+  const seenLines = new Set<string>();
+
+  for (const req of input.lines) {
+    if (seenLines.has(req.lineId)) return fail("The same line was listed twice. Combine the quantities.");
+    seenLines.add(req.lineId);
+    if (!Number.isInteger(req.qty) || req.qty < 1) return fail("Void quantity must be at least 1.");
+    const line = order.items.find((i) => i.id === req.lineId);
+    if (!line) return fail("Line not found on this bill.");
+    const already = line.voidedQty ?? 0;
+    const remaining = line.qty - already;
+    if (req.qty > remaining) return fail(`Cannot void more than ${remaining} of ${line.name}.`);
+    line.voidedQty = already + req.qty;
+    const portion = req.qty / line.qty;
+    refundPaisa += Math.round(line.lineTotalPaisa * portion);
+    voidPriced.push({
+      line: {
+        key: line.id,
+        kind: line.kind,
+        refId: line.refId,
+        qty: req.qty,
+        notes: line.notes,
+        config: line.config,
+      },
+      name: line.name,
+      detail: line.detail,
+      unitPricePaisa: line.unitPricePaisa,
+      lineTotalPaisa: Math.round(line.lineTotalPaisa * portion),
+    });
+  }
+
+  if (refundPaisa <= 0) return fail("Nothing to refund.");
+  const paid = orderPaid(order);
+  const alreadyRefunded = order.refunds.reduce((s, r) => s + r.amountPaisa, 0);
+  if (refundPaisa > paid - alreadyRefunded + order.onAccountPaisa) {
+    // Allow refund up to amount still economically on the bill
+  }
+
+  // Restore stock for voided quantities only, from each line's ORIGINAL sale snapshot.
+  let cogsBack = 0;
+  let legacyLines = 0;
+  for (const req of input.lines) {
+    const line = order.items.find((i) => i.id === req.lineId)!;
+    if (line.consumption) {
+      cogsBack += restoreFromSnapshot(next, order, line, line.voidedQty! - req.qty, line.voidedQty!, at, `Void lines ${order.number}: ${clean}`, input.actor);
+    } else {
+      legacyLines += 1;
+    }
+  }
+  if (legacyLines > 0) {
+    // Orders sold before snapshots existed: best effort from the current recipe, flagged in the audit trail.
+    const legacyPriced = voidPriced.filter((p) => !order.items.find((i) => i.id === p.line.key)?.consumption);
+    const planned = planConsumption(next, legacyPriced);
+    for (const move of planned.moves) {
+      applyMove(next, {
+        at,
+        ingredientId: move.ingredientId,
+        productId: move.productId,
+        type: "reversal",
+        qty: -move.qty,
+        unitCostPaisa: move.unitCostPaisa,
+        totalCostPaisa: move.totalCostPaisa,
+        method: "none",
+        partyId: null,
+        orderId: order.id,
+        reason: `Void lines ${order.number} (older bill, restored from current recipe): ${clean}`,
+        actor: input.actor,
+      });
+    }
+    cogsBack += planned.cogs;
+    audit(next, input.actor, "Legacy void restored from current recipe", `${order.number}: bill predates exact stock snapshots`, { orderId: order.id });
+  }
+  order.cogsPaisa = Math.max(0, order.cogsPaisa - cogsBack);
+
+  order.refunds.push({
+    id: uid(),
+    method: input.method,
+    amountPaisa: refundPaisa,
+    at,
+    note: clean,
+  });
+
+  // If credit sale, reduce party receivable proportionally when voiding
+  if (order.onAccountPaisa > 0 && order.partyId) {
+    const creditCut = Math.min(order.onAccountPaisa, refundPaisa);
+    if (creditCut > 0) {
+      order.onAccountPaisa -= creditCut;
+      next.ledger.push({
+        id: uid(),
+        partyId: order.partyId,
+        at,
+        type: "refund",
+        direction: "decrease",
+        amountPaisa: creditCut,
+        method: "none",
+        description: `Line void ${order.number}: ${clean}`,
+        orderId: order.id,
+        reversalOf: null,
+        reversed: false,
+      });
+    }
+  }
+
+  audit(next, input.actor, "Line void — stock restored", `${order.number} · refund ${refundPaisa} · ${clean}`, {
+    orderId: order.id,
+    reason: clean,
+    quantityChanged: input.lines.map((l) => `${l.qty}`).join(","),
+  });
+  return { ok: true, state: next, value: { refundPaisa } };
 }
 
 function skuTaken(state: AppState, sku: string, exceptId: string): boolean {
@@ -999,6 +1410,63 @@ export function saveProduct(state: AppState, product: Product, actor: string): R
       if (err) return fail(err);
     }
   }
+  // Drinks are stocked as whole bottles (NO.), never as ml. Validate stock links on drink sizes.
+  const prevProduct = next.products.find((item) => item.id === id);
+  const drinkSizes = product.sizes.map((size) => ({ ...size }));
+  if (product.type === "drink") {
+    const prevLink = (sizeId: string) => prevProduct?.sizes.find((x) => x.id === sizeId)?.ingredientId ?? null;
+    for (const size of drinkSizes) {
+      if (!size.ingredientId) continue;
+      const stockItem = next.ingredients.find((i) => i.id === size.ingredientId);
+      if (!stockItem) return fail(`${size.name}: the linked stock item no longer exists.`);
+      const changed = prevLink(size.id) !== size.ingredientId;
+      const dim = dimensionOf(stockItem.unit);
+      if (changed && (dim === "mass" || dim === "volume")) {
+        return fail(`${size.name}: bottles are stocked in NO., not ${stockItem.unit}. Pick a quantity-based item such as “${[stockItem.brand, stockItem.name, size.name].filter(Boolean).join(" ")}” or add one in Stock.`);
+      }
+      if (isCountUnit(stockItem.unit) && size.extraQty !== undefined && !Number.isInteger(size.extraQty)) {
+        return fail(`${size.name}: pieces per sale must be a whole number (1 for a single bottle).`);
+      }
+    }
+    // New drink (or new size) with no link: create / reuse the stock item for this brand + size, once.
+    const hasRecipe = state.recipes.some((r) => r.active && r.productId === id);
+    if (!product.trackMode && !hasRecipe && !product.linkedStockId) {
+      for (const size of drinkSizes) {
+        if (size.ingredientId || prevProduct?.sizes.some((x) => x.id === size.id)) continue;
+        const made = findOrCreateDrinkIngredient(next, name, size.name.trim(), size.pricePaisa);
+        if (!made.ok) return fail(made.error);
+        size.ingredientId = made.id;
+        size.extraQty = undefined;
+      }
+      if (product.sizes.length === 0 && !prevProduct) {
+        const made = findOrCreateDrinkIngredient(next, name, "", product.basePricePaisa);
+        if (!made.ok) return fail(made.error);
+        product = { ...product, linkedStockId: made.id };
+      }
+    }
+  }
+  product = { ...product, sizes: drinkSizes };
+  // Keep sizes and first-class variants in sync (stable ids from NamedPrice.id).
+  const variants: ProductVariant[] = (product.sizes ?? []).map((size, index) => {
+    const existing = product.variants?.find((v) => v.id === size.id || v.name === size.name);
+    const linked = size.ingredientId ?? existing?.linkedStockId ?? product.linkedStockId ?? null;
+    // Recomputed on every save so it can't go stale: explicit product mode wins, then a stock link, else recipe.
+    const inferredMode =
+      product.trackMode ??
+      (linked ? "finished" : product.trackStock ? "finished" : (existing?.trackMode === "none" ? "none" : "recipe"));
+    return {
+      id: size.id || existing?.id || uid(),
+      productId: id,
+      name: size.name.trim(),
+      sku: existing?.sku || `${sku}-${size.name.trim().toUpperCase().replace(/\s+/g, "").slice(0, 8) || index}`,
+      pricePaisa: size.pricePaisa,
+      costPricePaisa: existing?.costPricePaisa ?? product.costPricePaisa,
+      trackMode: inferredMode,
+      linkedStockId: linked,
+      sort: existing?.sort ?? index,
+      active: existing?.active ?? true,
+    };
+  });
   const saved: Product = {
     ...product,
     id,
@@ -1006,12 +1474,15 @@ export function saveProduct(state: AppState, product: Product, actor: string): R
     sku,
     description: product.description.trim(),
     sizes: product.sizes,
+    variants,
     flavours: product.flavours,
     halfAndHalf: product.halfAndHalf && product.flavours.length > 0,
     addons: product.addons,
     modifierGroups: product.modifierGroups ?? [],
     stockQty: product.trackStock ? product.stockQty : 0,
     prepNotes: product.prepNotes?.trim() || undefined,
+    linkedStockId: product.linkedStockId?.trim() || null,
+    trackMode: product.trackMode,
   };
   const index = next.products.findIndex((item) => item.id === id);
   if (index >= 0) {
@@ -1355,6 +1826,7 @@ export function postLedger(
   if (input.description.trim().length < 3) return fail("Add a short note so this entry can be traced.");
   const at = dateAtNoon(input.day);
   if (!at) return fail("That date is not valid.");
+  if (isDayClosed(state, input.day)) return fail(`Day ${input.day} is closed. Reopen it first (owner).`);
   const next = structuredClone(state);
   const party = next.parties.find((item) => item.id === input.partyId);
   if (!party) return fail("Party not found.");
@@ -1395,6 +1867,92 @@ export function postLedger(
   return { ok: true, state: next, value: id };
 }
 
+const normText = (value?: string | null) => (value ?? "").trim().toLowerCase().replace(/\s+/g, " ");
+
+/** Stock identity: brand (or name) + size. Pepsi 500ml and Pepsi 1.5L are different; two "Pepsi 500ml" are not allowed. */
+const ingredientIdentity = (item: Pick<Ingredient, "name" | "brand" | "sizeLabel">) =>
+  `${normText(item.brand || item.name)}|${normText(item.name)}|${normText(item.sizeLabel)}`;
+
+function findDrinkIngredient(state: AppState, brand: string, size: string): Ingredient | undefined {
+  return state.ingredients.find(
+    (item) => normText(item.brand || item.name) === normText(brand) && normText(item.sizeLabel) === normText(size),
+  );
+}
+
+/**
+ * Find the stock item for a drink brand + size, or create it (quantity-based, NO./bottles, zero stock).
+ * Idempotent: saving the same drink again never creates a second record. Returns an error if the
+ * matching item exists but is archived (restore it instead of duplicating).
+ */
+function findOrCreateDrinkIngredient(
+  next: AppState,
+  brand: string,
+  size: string,
+  sellingPricePaisa: number | null,
+): { ok: true; id: string; created: boolean } | { ok: false; error: string } {
+  const existing = findDrinkIngredient(next, brand, size);
+  if (existing) {
+    if (existing.active === false) return { ok: false, error: `${brand} ${size} already exists in stock but is archived. Restore it instead of creating another.` };
+    return { ok: true, id: existing.id, created: false };
+  }
+  const id = uid();
+  next.ingredients.push({
+    id,
+    name: brand.trim(),
+    brand: brand.trim(),
+    sizeLabel: size.trim() || undefined,
+    unit: "pcs",
+    purchaseUnit: "pcs",
+    kind: "direct",
+    category: "Drinks",
+    stockQty: 0,
+    avgCostPaisa: 0,
+    minQty: 0,
+    active: true,
+    sellingPricePaisa,
+    parentId: null,
+  });
+  return { ok: true, id, created: true };
+}
+
+/**
+ * One-click helper for an EXISTING drink: create (or reuse) the bottle stock item for every size
+ * that has no stock link yet, and link it. Safe to press repeatedly: no duplicates are created.
+ */
+export function linkDrinkStock(state: AppState, productId: string, actor: string): Result<number> {
+  const next = structuredClone(state);
+  const product = next.products.find((p) => p.id === productId);
+  if (!product) return fail("That menu item no longer exists.");
+  if (next.recipes.some((r) => r.active && r.productId === productId)) {
+    return fail("This item has a recipe. Remove the recipe first, or keep it as a recipe item.");
+  }
+  let linked = 0;
+  if (product.sizes.length === 0) {
+    if (product.linkedStockId) return fail("This drink is already linked to a stock item.");
+    const made = findOrCreateDrinkIngredient(next, product.name, "", product.basePricePaisa);
+    if (!made.ok) return fail(made.error);
+    product.linkedStockId = made.id;
+    linked = 1;
+  } else {
+    for (const size of product.sizes) {
+      if (size.ingredientId) continue;
+      const made = findOrCreateDrinkIngredient(next, product.name, size.name.trim(), size.pricePaisa);
+      if (!made.ok) return fail(made.error);
+      size.ingredientId = made.id;
+      size.extraQty = undefined;
+      const variant = product.variants?.find((v) => v.id === size.id || v.name === size.name);
+      if (variant) {
+        variant.linkedStockId = made.id;
+        if (!product.trackMode) variant.trackMode = "finished";
+      }
+      linked += 1;
+    }
+  }
+  if (linked === 0) return fail("Every size already has a stock item.");
+  audit(next, actor, "drink stock linked", `${product.name}: ${linked} size(s) linked to bottle stock`, { itemName: product.name });
+  return { ok: true, state: next, value: linked };
+}
+
 export function saveIngredient(state: AppState, ingredient: Ingredient, actor: string): Result<string> {
   const name = ingredient.name.trim();
   if (name.length < 2) return fail("Ingredient name is required.");
@@ -1402,8 +1960,45 @@ export function saveIngredient(state: AppState, ingredient: Ingredient, actor: s
   if (ingredient.conversionFactor !== undefined && ingredient.conversionFactor <= 0) {
     return fail("Conversion factor must be greater than zero.");
   }
+  if (ingredient.packagingFactor != null && !(ingredient.packagingFactor > 0)) {
+    return fail("Packaging factor must be greater than zero.");
+  }
+  const packError = validatePackRules(ingredient.packRules);
+  if (packError) return fail(packError);
+  if (!Number.isFinite(ingredient.stockQty) || ingredient.stockQty < 0) {
+    return fail("Opening quantity can't be negative.");
+  }
+  if (!(ingredient.avgCostPaisa >= 0) || !Number.isFinite(ingredient.avgCostPaisa)) {
+    return fail("Cost can't be negative.");
+  }
+  // Unit sanity: purchase unit and stock unit must measure the same kind of thing.
+  const purchaseUnit = ingredient.purchaseUnit?.trim();
+  if (purchaseUnit) {
+    const a = dimensionOf(ingredient.unit);
+    const b = dimensionOf(purchaseUnit);
+    if (a && b && a !== "pack" && b !== "pack" && a !== b) {
+      return fail(`Purchase unit (${purchaseUnit}) and stock unit (${ingredient.unit}) don't match. Weight items use KG → g; piece items use NO. → NO.`);
+    }
+  }
+  if (isCountUnit(ingredient.unit) && !Number.isInteger(ingredient.stockQty)) {
+    return fail("Piece-based items (NO., bottles, eggs) must be whole numbers.");
+  }
   const next = structuredClone(state);
   const id = ingredient.id || uid();
+  const isNew = !next.ingredients.some((item) => item.id === id);
+  const previous = next.ingredients.find((item) => item.id === id);
+  // One stock record per brand + name + size.
+  if (isNew || (previous && ingredientIdentity(previous) !== ingredientIdentity({ name, brand: ingredient.brand, sizeLabel: ingredient.sizeLabel }))) {
+    const key = ingredientIdentity({ name, brand: ingredient.brand, sizeLabel: ingredient.sizeLabel });
+    const clash = next.ingredients.find((item) => item.id !== id && ingredientIdentity(item) === key);
+    if (clash) {
+      return fail(`${[clash.brand, clash.name, clash.sizeLabel].filter(Boolean).join(" ")} already exists${clash.active === false ? " (archived — restore it)" : ""}. Use that item or change the brand / size.`);
+    }
+  }
+  // A unit change after stock was recorded would silently turn 10 KG into 10 g.
+  if (previous && previous.unit.trim() !== ingredient.unit.trim() && next.stockMovements.some((m) => m.ingredientId === id)) {
+    return fail("The unit can't be changed after stock has been recorded. Create a new item with the right unit.");
+  }
   const saved: Ingredient = {
     ...ingredient,
     id,
@@ -1418,47 +2013,142 @@ export function saveIngredient(state: AppState, ingredient: Ingredient, actor: s
     stockQty: roundQty(ingredient.stockQty),
     reorderLevel: ingredient.reorderLevel,
     productionRecipeId: ingredient.productionRecipeId ?? null,
+    parentId: ingredient.parentId ?? null,
+    brand: ingredient.brand?.trim() || undefined,
+    sizeLabel: ingredient.sizeLabel?.trim() || undefined,
+    sellingPricePaisa: ingredient.sellingPricePaisa ?? null,
+    supplier: ingredient.supplier?.trim() || undefined,
+    barcode: ingredient.barcode?.trim() || undefined,
+    expiryDate: ingredient.expiryDate || null,
   };
   const index = next.ingredients.findIndex((item) => item.id === id);
   if (index >= 0) {
+    // Never overwrite live stock or weighted-average cost from the form.
     saved.stockQty = next.ingredients[index]!.stockQty;
     saved.avgCostPaisa = next.ingredients[index]!.avgCostPaisa;
     next.ingredients[index] = saved;
   } else {
+    const openingQty = roundQty(ingredient.stockQty);
+    const openingCost = ingredient.avgCostPaisa;
     saved.stockQty = 0;
     saved.avgCostPaisa = 0;
     next.ingredients.push(saved);
+    // Quantity typed on a NEW item is real opening stock: it goes through the ledger, never straight into the balance.
+    if (openingQty > 0) {
+      applyMove(next, {
+        at: new Date().toISOString(),
+        ingredientId: id,
+        productId: null,
+        type: "opening",
+        qty: openingQty,
+        unitCostPaisa: openingCost,
+        totalCostPaisa: Math.round(openingQty * openingCost),
+        method: "none",
+        partyId: null,
+        orderId: null,
+        reason: "Opening stock",
+        actor,
+      });
+    }
   }
-  audit(next, actor, "ingredient", name);
+  const label = [saved.brand, saved.name, saved.sizeLabel].filter(Boolean).join(" · ") || name;
+  audit(next, actor, isNew ? "Stock item created" : "Stock item edited", label, {
+    itemName: label,
+    previousValue: previous ? `${previous.unit} · min ${previous.minQty}` : undefined,
+    newValue: `${saved.unit} · min ${saved.minQty}`,
+    reason: isNew ? "New stock item" : "Details updated",
+  });
   return { ok: true, state: next, value: id };
+}
+
+/** Names of recipes / products / modifiers that still reference this stock item. */
+export function ingredientUsage(state: AppState, id: string): string[] {
+  const out: string[] = [];
+  for (const r of state.recipes) {
+    if (r.lines.some((l) => l.ingredientId === id)) {
+      const name = r.productId ? state.products.find((p) => p.id === r.productId)?.name : state.deals.find((d) => d.id === r.dealId)?.title;
+      out.push(`recipe ${name ?? r.id}${r.sizeName ? ` (${r.sizeName})` : ""}`);
+    }
+  }
+  for (const p of state.products) {
+    if (p.linkedStockId === id || p.sizes.some((x) => x.ingredientId === id) || p.addons.some((a) => a.ingredientId === id)) out.push(`product ${p.name}`);
+    else if (p.modifierGroups?.some((g) => g.options.some((o) => o.ingredientId === id))) out.push(`product ${p.name}`);
+  }
+  return out;
 }
 
 export function removeIngredient(state: AppState, id: string, actor: string): Result<{ archived: boolean }> {
   const next = structuredClone(state);
   const ingredient = next.ingredients.find((item) => item.id === id);
   if (!ingredient) return fail("Ingredient not found.");
+  const label = [ingredient.brand, ingredient.name, ingredient.sizeLabel].filter(Boolean).join(" · ") || ingredient.name;
+  const usedBy = ingredientUsage(next, id);
   const hasHistory = next.stockMovements.some((move) => move.ingredientId === id);
-  if (hasHistory) {
-    // Past stock records point at this ingredient, so hide it instead of erasing history.
+  if (usedBy.length > 0 && !hasHistory) {
+    return fail(`${label} is still used by ${usedBy.slice(0, 3).join(", ")}${usedBy.length > 3 ? ` and ${usedBy.length - 3} more` : ""}. Remove it there first.`);
+  }
+  // Also protect if any variant still points at this parent.
+  const hasChildren = next.ingredients.some((item) => item.parentId === id && item.active);
+  if (hasHistory || hasChildren) {
+    // Past stock records (or live variants) point at this item, so hide it instead of erasing history.
     ingredient.active = false;
-    audit(next, actor, "archive-ingredient", ingredient.name);
+    audit(next, actor, "Stock item archived", label, {
+      itemName: label,
+      reason: hasChildren ? "Has active variants" : "Has stock movement history",
+    });
     return { ok: true, state: next, value: { archived: true } };
   }
   next.ingredients = next.ingredients.filter((item) => item.id !== id);
   for (const recipe of next.recipes) {
     recipe.lines = recipe.lines.filter((line) => line.ingredientId !== id);
   }
-  audit(next, actor, "delete-ingredient", ingredient.name);
+  audit(next, actor, "Stock item deleted", label, { itemName: label, reason: "Permanently removed" });
   return { ok: true, state: next, value: { archived: false } };
+}
+
+/**
+ * Correct a stock discrepancy: the user enters the ACTUAL counted quantity (in the item's stock unit).
+ * The system records previous quantity, new quantity, difference and reason as one ledger movement.
+ */
+export function adjustStockTo(
+  state: AppState,
+  input: { ingredientId: string; actualQty: number; reason: string; day: string },
+  actor: string,
+): Result<{ previousQty: number; newQty: number; difference: number }> {
+  const item = state.ingredients.find((i) => i.id === input.ingredientId);
+  if (!item) return fail("Choose a stock item first.");
+  if (!Number.isFinite(input.actualQty) || input.actualQty < 0) return fail("The counted quantity can't be negative.");
+  const actual = roundQty(input.actualQty);
+  const difference = roundQty(actual - item.stockQty);
+  if (difference === 0) return fail("The counted quantity matches the system. Nothing to adjust.");
+  const result = postStock(
+    state,
+    {
+      ingredientId: item.id,
+      type: "adjustment",
+      qty: Math.abs(difference),
+      adjustmentIn: difference > 0,
+      unitCostPaisa: 0,
+      reason: `${input.reason.trim()} (counted ${actual}, system had ${item.stockQty})`,
+      partyId: null,
+      method: "none",
+      day: input.day,
+    },
+    actor,
+  );
+  if (!result.ok) return result as Result<never>;
+  return { ok: true, state: result.state, value: { previousQty: item.stockQty, newQty: actual, difference } };
 }
 
 export function postStock(
   state: AppState,
   input: {
     ingredientId: string;
-    type: "purchase" | "out" | "wastage" | "adjustment";
+    type: "purchase" | "purchase_return" | "out" | "wastage" | "adjustment";
     qty: number;
     adjustmentIn: boolean;
+    /** Supplier invoice / purchase reference. */
+    reference?: string;
     unitCostPaisa: number;
     /** Exact total paid for this purchase (paisa). Preferred over qty * unitCost to avoid rounding drift. */
     totalCostPaisa?: number;
@@ -1485,9 +2175,12 @@ export function postStock(
   if (!ingredient.active) {
     return fail(`${ingredient.name} is archived. Restore it before adding stock.`);
   }
+  if (isCountUnit(ingredient.unit) && !Number.isInteger(input.qty)) {
+    return fail(`${ingredient.name} is counted in whole pieces. Enter a whole number.`);
+  }
   let qty = roundQty(input.qty);
-  let type: StockMovement["type"] = input.type;
-  if (input.type === "out" || input.type === "wastage") qty = -qty;
+  const type: StockMovement["type"] = input.type;
+  if (input.type === "out" || input.type === "wastage" || input.type === "purchase_return") qty = -qty;
   if (input.type === "adjustment") qty = input.adjustmentIn ? qty : -qty;
 
   // Purchase total: prefer exact totalCostPaisa from the UI (what was actually paid).
@@ -1550,8 +2243,27 @@ export function postStock(
     partyId: input.partyId,
     orderId: null,
     reason: input.reason.trim(),
+    reference: input.reference?.trim() || undefined,
+    actor,
   });
-  audit(next, actor, "stock", `${ingredient.name} ${qty}`);
+  const label = [ingredient.brand, ingredient.name, ingredient.sizeLabel].filter(Boolean).join(" · ") || ingredient.name;
+  const actionLabel =
+    input.type === "purchase"
+      ? "Stock purchased"
+      : input.type === "purchase_return"
+        ? "Purchase returned to supplier"
+        : input.type === "wastage"
+        ? "Stock wasted"
+        : input.type === "out"
+          ? "Stock decreased"
+          : input.adjustmentIn
+            ? "Stock adjusted up"
+            : "Stock adjusted down";
+  audit(next, actor, actionLabel, `${label}: ${qty > 0 ? "+" : ""}${qty} ${ingredient.unit}`, {
+    itemName: label,
+    quantityChanged: `${qty > 0 ? "+" : ""}${qty} ${ingredient.unit}`,
+    reason: input.reason.trim(),
+  });
   return { ok: true, state: next, value: ingredient.id };
 }
 
@@ -1559,26 +2271,89 @@ export function saveRecipe(state: AppState, recipe: Recipe, actor: string): Resu
   if (!recipe.productId && !recipe.dealId) return fail("Attach the recipe to a product or a deal.");
   if (recipe.productId && recipe.dealId) return fail("A recipe is for a product or a deal, not both.");
   if (recipe.lines.length === 0) return fail("Add at least one ingredient.");
+  const product = recipe.productId ? state.products.find((p) => p.id === recipe.productId) : undefined;
+  if (recipe.productId && !product) return fail("That menu product no longer exists.");
+  if (recipe.dealId && !state.deals.some((d) => d.id === recipe.dealId)) return fail("That deal no longer exists.");
+
+  // Resolve the variant this recipe belongs to (stable id, never just a display name).
+  let variantId = recipe.variantId ?? null;
+  if (product) {
+    if (variantId && !(product.variants ?? []).some((v) => v.id === variantId) && !product.sizes.some((x) => x.id === variantId)) {
+      return fail(`That size does not belong to ${product.name}.`);
+    }
+    if (!variantId && recipe.sizeName) {
+      const v = product.variants?.find((x) => x.name === recipe.sizeName) ?? undefined;
+      const s2 = product.sizes.find((x) => x.name === recipe.sizeName);
+      variantId = v?.id ?? s2?.id ?? null;
+      if (!variantId) return fail(`${recipe.sizeName} is not a size of ${product.name}.`);
+    }
+    if (!variantId && !recipe.isAdjustment && (product.sizes.length > 0 || (product.variants?.length ?? 0) > 0)) {
+      return fail(`Choose which size of ${product.name} this recipe is for. Each size needs its own recipe.`);
+    }
+  }
+
+  // Lines: known ingredient, positive qty, one line per ingredient, explicit unit converted to the stock unit.
+  const seen = new Set<string>();
+  const lines: Recipe["lines"] = [];
   for (const line of recipe.lines) {
-    if (!state.ingredients.some((item) => item.id === line.ingredientId)) return fail("An ingredient on this recipe was removed.");
-    if (!recipe.isAdjustment && !(line.qty > 0)) return fail("Recipe quantities must be greater than zero.");
-    if (recipe.isAdjustment && line.qty === 0) return fail("Adjustment quantity cannot be zero.");
+    const ingredient = state.ingredients.find((item) => item.id === line.ingredientId);
+    if (!ingredient) return fail("An ingredient on this recipe was removed.");
+    if (seen.has(line.ingredientId)) {
+      return fail(`${ingredient.name} is listed twice. Combine it into one line so the quantity is clear.`);
+    }
+    seen.add(line.ingredientId);
+    let qty = line.qty;
+    let entryQty = line.entryQty;
+    let entryUnit = line.entryUnit;
+    if (entryUnit && entryQty !== undefined) {
+      const converted = convertToIngredientUnit(entryQty, entryUnit, ingredient.unit, ingredient.packagingFactor, ingredient.packRules);
+      if (converted.error) return fail(`${ingredient.name}: ${converted.error}`);
+      qty = converted.qty;
+    } else {
+      entryQty = undefined;
+      entryUnit = undefined;
+    }
+    if (!recipe.isAdjustment && !(qty > 0)) return fail("Recipe quantities must be greater than zero.");
+    if (recipe.isAdjustment && qty === 0) return fail("Adjustment quantity cannot be zero.");
+    if (!Number.isFinite(qty)) return fail("Recipe quantities must be numbers.");
+    lines.push({ ...line, qty: roundQty(qty), entryQty, entryUnit });
+  }
+
+  const id = recipe.id || uid();
+  // Only one active recipe per product + size + flavour (or deal) + modifier combination.
+  const comboKey = (r: Recipe, vId: string | null) =>
+    [r.productId ?? "", r.dealId ?? "", vId ?? r.sizeName ?? "", r.flavourName ?? "", r.isAdjustment ? "adj" : "base", [...(r.requiredModifierOptionIds ?? [])].sort().join(",")].join("|");
+  if (recipe.active) {
+    const mine = comboKey(recipe, variantId);
+    const clash = state.recipes.find((r) => r.active && r.id !== id && comboKey(r, r.variantId ?? null) === mine);
+    if (clash) {
+      return fail(
+        `There is already an active recipe for ${product?.name ?? "this deal"}${recipe.sizeName ? ` (${recipe.sizeName})` : ""}${recipe.flavourName ? ` · ${recipe.flavourName}` : ""}. Edit that one instead.`,
+      );
+    }
   }
   const next = structuredClone(state);
-  const id = recipe.id || uid();
+  const prev = next.recipes.find((item) => item.id === id);
   const saved: Recipe = {
     ...recipe,
     id,
+    variantId,
     flavourName: recipe.flavourName ?? null,
     requiredModifierOptionIds: recipe.requiredModifierOptionIds ?? [],
     isAdjustment: !!recipe.isAdjustment,
-    lines: recipe.lines.map((line) => ({ ...line, qty: roundQty(line.qty) })),
+    lines,
     note: recipe.note.trim(),
+    version: prev ? (prev.version ?? 1) + 1 : 1,
   };
   const index = next.recipes.findIndex((item) => item.id === id);
   if (index >= 0) next.recipes[index] = saved;
   else next.recipes.push(saved);
-  audit(next, actor, "recipe", id);
+  audit(next, actor, "recipe", `${product?.name ?? "Deal"}${recipe.sizeName ? ` (${recipe.sizeName})` : ""} v${saved.version}`, {
+    itemName: product?.name,
+    previousValue: prev ? prev.lines.map((l) => `${l.ingredientId}:${l.qty}`).join(", ") : undefined,
+    newValue: lines.map((l) => `${l.ingredientId}:${l.qty}`).join(", "),
+    reason: prev ? "Recipe updated (past sales keep their own snapshot)" : "Recipe created",
+  });
   return { ok: true, state: next, value: id };
 }
 
@@ -1773,6 +2548,12 @@ export function saveExpense(state: AppState, expense: Expense, actor: string): R
   if (expense.amountPaisa === 0) return fail("Enter an amount.");
   if (!expense.category.trim()) return fail("Pick a category.");
   if (expense.description.trim().length < 3) return fail("Add a short description.");
+  const expenseDay = businessDate(expense.at || new Date().toISOString());
+  if (isDayClosed(state, expenseDay)) return fail(`Day ${expenseDay} is closed. Reopen it first (owner).`);
+  const earlier = state.expenses.find((item) => item.id === expense.id);
+  if (earlier && isDayClosed(state, businessDate(earlier.at))) {
+    return fail(`Day ${businessDate(earlier.at)} is closed. Reopen it first (owner).`);
+  }
   const next = structuredClone(state);
   const id = expense.id || uid();
   const saved: Expense = {
@@ -1795,6 +2576,9 @@ export function voidExpense(state: AppState, id: string, reason: string, actor: 
   const next = structuredClone(state);
   const expense = next.expenses.find((item) => item.id === id);
   if (!expense) return fail("Expense not found.");
+  if (isDayClosed(state, businessDate(expense.at))) {
+    return fail(`Day ${businessDate(expense.at)} is closed. Reopen it first (owner).`);
+  }
   expense.voided = true;
   expense.voidReason = reason.trim();
   audit(next, actor, "void-expense", expense.description);
