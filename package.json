@@ -1,8 +1,8 @@
 {
   "name": "beerflow-pos",
   "productName": "BeerFlow POS",
-  "version": "2.3.0",
-  "description": "Offline restaurant & cafe POS by BeerFlow Technologies \u2014 orders, stock, parties, day close. White-label ready for any shop.",
+  "version": "2.5.0",
+  "description": "Offline restaurant & cafe POS by BeerFlow Technologies — orders, stock, parties, day close. White-label ready for any shop.",
   "author": "BeerFlow Technologies",
   "private": true,
   "sideEffects": false,
@@ -21,7 +21,8 @@
     "preview:stop": "node scripts/preview.mjs stop",
     "typecheck": "tsc --noEmit",
     "check:auth": "node scripts/check-auth-invariant.mjs",
-    "test": "node --test 'scripts/**/*.test.mjs' && node --experimental-strip-types --test src/lib/app-data/app-data.test.ts src/lib/app-data/readiness-schedule.test.ts src/lib/auth/gate-identity.test.ts src/lib/auth/sign-in-gate.test.ts src/lib/preview-path-prefix.test.ts src/lib/pos/logic.test.ts",
+    "test:pos": "node --experimental-strip-types --test src/lib/pos/logic.test.ts src/lib/pos/safety.test.ts src/lib/pos/store.integration.test.ts src/lib/pos/units.test.ts src/lib/pos/inventory-audit.test.ts src/lib/pos/inventory-engine.test.ts src/lib/pos/stock-types.test.ts",
+    "test": "node --test 'scripts/**/*.test.mjs' && node --experimental-strip-types --test src/lib/app-data/app-data.test.ts src/lib/app-data/readiness-schedule.test.ts src/lib/auth/gate-identity.test.ts src/lib/auth/sign-in-gate.test.ts src/lib/preview-path-prefix.test.ts src/lib/pos/logic.test.ts src/lib/pos/safety.test.ts src/lib/pos/store.integration.test.ts src/lib/pos/units.test.ts src/lib/pos/inventory-audit.test.ts src/lib/pos/inventory-engine.test.ts src/lib/pos/stock-types.test.ts",
     "lint": "eslint .",
     "format": "prettier --write .",
     "electron:dev": "electron .",
@@ -34,7 +35,7 @@
   "build": {
     "appId": "com.beerflow.pos",
     "productName": "BeerFlow POS",
-    "copyright": "Copyright \u00a9 BeerFlow Technologies",
+    "copyright": "Copyright © BeerFlow Technologies",
     "directories": {
       "output": "release",
       "buildResources": "build"
@@ -161,6 +162,7 @@
     "eslint-plugin-prettier": "^5.2.6",
     "eslint-plugin-react-hooks": "^5.2.0",
     "eslint-plugin-react-refresh": "^0.4.20",
+    "fake-indexeddb": "^6.2.8",
     "globals": "^15.15.0",
     "playwright": "^1.62.0",
     "prettier": "^3.4.0",

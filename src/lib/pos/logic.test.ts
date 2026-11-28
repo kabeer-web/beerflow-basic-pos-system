@@ -6,6 +6,8 @@ import {
   cancelOrder,
   checkout,
   closeDay,
+  parkOrder,
+  voidOrderLines,
   convertToIngredientUnit,
   customerStats,
   findCustomerByIdentity,
@@ -225,7 +227,7 @@ test("cancel reverses stock, cash, and a credit sale", () => {
   assert.equal(summary.cancelledCount, 1);
 });
 
-test("a deal recipe is deducted once, not per pizza inside it", () => {
+test("a deal-level recipe (extras) is deducted once per deal, and component recipes are consumed as well", () => {
   const state = createSeedState();
   const dough = state.ingredients.find((item) => item.id === "ing-dough")!;
   dough.stockQty = 10;
@@ -251,8 +253,16 @@ test("a deal recipe is deducted once, not per pizza inside it", () => {
   const sold = sell(state, dealLine(state, "deal-01"));
   assert.equal(sold.ok, true);
   if (!sold.ok) return;
-  assert.equal(sold.state.ingredients.find((item) => item.id === "ing-dough")!.stockQty, 9);
-  assert.equal(sold.state.orders[0]!.cogsPaisa, 8000);
+  // Same sale WITHOUT the deal-level extras recipe: the difference is exactly one deal recipe (1 dough).
+  const noExtras = structuredClone(state);
+  noExtras.recipes = noExtras.recipes.filter((r) => r.id !== "rec-deal");
+  const soldNoExtras = sell(noExtras, dealLine(noExtras, "deal-01"));
+  assert.equal(soldNoExtras.ok, true);
+  if (!soldNoExtras.ok) return;
+  const doughWith = sold.state.ingredients.find((item) => item.id === "ing-dough")!.stockQty;
+  const doughWithout = soldNoExtras.state.ingredients.find((item) => item.id === "ing-dough")!.stockQty;
+  assert.equal(doughWithout - doughWith, 1, "deal extras recipe must be deducted exactly once per deal");
+  assert.equal(sold.state.orders[0]!.cogsPaisa - soldNoExtras.state.orders[0]!.cogsPaisa, 8000);
   const bare = createSeedState();
   bare.ingredients.find((item) => item.id === "ing-dough")!.stockQty = 10;
   bare.recipes.push({
@@ -460,16 +470,24 @@ test("passwords are not stored as plain text", async () => {
   assert.equal(await verifyPassword("counter", hash), false);
 });
 
-test("deleting an ingredient with no history removes it and its recipe lines", () => {
+test("an ingredient still used by a recipe cannot be deleted (no silent recipe stripping); unused ones are removed", () => {
   const state = createSeedState();
-  const recipeUses = state.recipes.some((recipe) => recipe.lines.some((line) => line.ingredientId === "ing-cheese"));
-  const result = removeIngredient(state, "ing-cheese", "Owner");
+  assert.ok(state.recipes.some((recipe) => recipe.lines.some((line) => line.ingredientId === "ing-cheese")));
+  const blocked = removeIngredient(state, "ing-cheese", "Owner");
+  assert.equal(blocked.ok, false, "must refuse while a recipe uses it");
+  const clean = structuredClone(state);
+  for (const recipe of clean.recipes) recipe.lines = recipe.lines.filter((line) => line.ingredientId !== "ing-cheese");
+  clean.recipes = clean.recipes.filter((recipe) => recipe.lines.length > 0);
+  for (const product of clean.products) {
+    product.sizes = product.sizes.map((size) => (size.ingredientId === "ing-cheese" ? { ...size, ingredientId: null } : size));
+    product.addons = product.addons.map((addon) => (addon.ingredientId === "ing-cheese" ? { ...addon, ingredientId: null } : addon));
+    if (product.linkedStockId === "ing-cheese") product.linkedStockId = null;
+  }
+  const result = removeIngredient(clean, "ing-cheese", "Owner");
   assert.equal(result.ok, true);
   if (!result.ok) return;
   assert.equal(result.value.archived, false);
   assert.equal(result.state.ingredients.some((item) => item.id === "ing-cheese"), false);
-  assert.equal(result.state.recipes.some((recipe) => recipe.lines.some((line) => line.ingredientId === "ing-cheese")), false);
-  assert.equal(typeof recipeUses, "boolean");
 });
 
 test("an ingredient with stock history is hidden, not erased", () => {
@@ -605,7 +623,7 @@ test("audit: multi-pizza order and extra cheese match expected remaining stock",
 });
 
 test("audit: duplicate checkout key does not deduct stock twice", () => {
-  let state = createSeedState();
+  const state = createSeedState();
   cheeseOf(state).stockQty = 5000;
   const line = pizzaLine("Large", ["Tikka"]);
   line.key = "same-key";
@@ -638,7 +656,7 @@ test("audit: block negative stock prevents sale when cheese is short", () => {
 });
 
 test("audit: purchase via postStock and unit conversion path", () => {
-  let state = createSeedState();
+  const state = createSeedState();
   const converted = convertToIngredientUnit(5, "kg", "g");
   assert.equal(converted.qty, 5000);
   const result = postStock(
@@ -665,7 +683,7 @@ test("audit: purchase via postStock and unit conversion path", () => {
 });
 
 test("audit: deal with two small pizzas deducts 200g cheese", () => {
-  let state = createSeedState();
+  const state = createSeedState();
   cheeseOf(state).stockQty = 5000;
   const result = stockSale(state, [dealLine(state, "deal-01")]);
   assert.equal(result.ok, true);
@@ -742,7 +760,7 @@ test("close day saves snapshot and does not wipe stock or parties", () => {
 });
 
 test("delivery charge is added once to total and stored on the order", () => {
-  let state = createSeedState();
+  const state = createSeedState();
   state.cart = {
     ...state.cart,
     channel: "delivery",
@@ -1440,4 +1458,416 @@ test("production blocks circular recipes and insufficient stock when protected",
   } as any);
   const preview = previewProduction(state, "ing-prep", 1);
   assert.equal(preview.ok, false);
+});
+
+/* ------------------------------------------------------------------ */
+/*  Direct-sale stock linking & variants (2.5 upgrade)                 */
+/* ------------------------------------------------------------------ */
+
+test("product linkedStockId deducts exact stock variant on checkout", () => {
+  let state = createInstallState();
+  state.settings.blockNegativeStock = true;
+
+  // Parent + 1.5L variant
+  let r = saveIngredient(state, {
+    id: "stk-7up-parent", name: "7UP", unit: "bottle", kind: "direct",
+    stockQty: 0, avgCostPaisa: 0, minQty: 5, active: true, brand: "7UP",
+  }, "Owner");
+  assert.equal(r.ok, true); if (!r.ok) return; state = r.state;
+
+  r = saveIngredient(state, {
+    id: "stk-7up-15", name: "7UP", unit: "bottle", kind: "direct",
+    stockQty: 0, avgCostPaisa: 0, minQty: 3, active: true,
+    parentId: "stk-7up-parent", brand: "7UP", sizeLabel: "1.5L",
+  }, "Owner");
+  assert.equal(r.ok, true); if (!r.ok) return; state = r.state;
+
+  // Purchase 10 bottles of 1.5L
+  const buy = postStock(state, {
+    ingredientId: "stk-7up-15", type: "purchase", qty: 10, adjustmentIn: true,
+    unitCostPaisa: 12000, reason: "Opening stock 7UP 1.5L", partyId: null, method: "cash", day: localDate(),
+  }, "Owner");
+  assert.equal(buy.ok, true, buy.ok ? "" : (buy as any).error); if (!buy.ok) return; state = buy.state;
+  assert.equal(state.ingredients.find((i) => i.id === "stk-7up-15")!.stockQty, 10);
+
+  // Menu product linked to the 1.5L variant
+  const catId = state.categories[0]?.id ?? "cat-1";
+  if (!state.categories.length) {
+    state.categories.push({ id: "cat-1", name: "Drinks", kind: "drinks", sort: 1, active: true });
+  }
+  const prod = saveProduct(state, {
+    id: "prod-7up-15", name: "7UP 1.5L", description: "", sku: "7UP15",
+    categoryId: state.categories[0]!.id, type: "drink", imageId: null,
+    basePricePaisa: 15000, costPricePaisa: 12000, sizes: [], flavours: [], halfAndHalf: false,
+    addons: [], modifierGroups: [], trackStock: false, stockQty: 0, minStock: 0, active: true, sort: 1,
+    linkedStockId: "stk-7up-15",
+  }, "Owner");
+  assert.equal(prod.ok, true, prod.ok ? "" : (prod as any).error); if (!prod.ok) return; state = prod.state;
+
+  // Sell 2
+  state = {
+    ...state,
+    cart: {
+      ...state.cart,
+      lines: [{ key: "l1", kind: "product", refId: "prod-7up-15", qty: 2, notes: "", config: {} }],
+      idempotencyKey: "idem-7up-1",
+    },
+  };
+  const sold = checkout(state, {
+    actorId: "owner", actorName: "Owner",
+    tenders: [{ method: "cash", tenderedPaisa: 30000 }],
+  });
+  assert.equal(sold.ok, true, sold.ok ? "" : (sold as any).error); if (!sold.ok) return;
+  state = sold.state;
+  assert.equal(state.ingredients.find((i) => i.id === "stk-7up-15")!.stockQty, 8);
+  // Parent stock unchanged
+  assert.equal(state.ingredients.find((i) => i.id === "stk-7up-parent")!.stockQty, 0);
+  // Audit records automatic deduction
+  assert.ok(state.audit.some((e) => e.action === "Stock Deducted Automatically"));
+});
+
+test("size-level stock link deducts only the selected size variant", () => {
+  let state = createInstallState();
+  if (!state.categories.length) {
+    state.categories.push({ id: "cat-d", name: "Drinks", kind: "drinks", sort: 1, active: true });
+  }
+  let r = saveIngredient(state, {
+    id: "stk-pep-250", name: "Pepsi", unit: "bottle", kind: "direct",
+    stockQty: 0, avgCostPaisa: 0, minQty: 0, active: true, brand: "Pepsi", sizeLabel: "250ml",
+  }, "Owner");
+  assert.equal(r.ok, true); if (!r.ok) return; state = r.state;
+  r = saveIngredient(state, {
+    id: "stk-pep-500", name: "Pepsi", unit: "bottle", kind: "direct",
+    stockQty: 0, avgCostPaisa: 0, minQty: 0, active: true, brand: "Pepsi", sizeLabel: "500ml",
+  }, "Owner");
+  assert.equal(r.ok, true); if (!r.ok) return; state = r.state;
+
+  for (const id of ["stk-pep-250", "stk-pep-500"]) {
+    const buy = postStock(state, {
+      ingredientId: id, type: "purchase", qty: 20, adjustmentIn: true,
+      unitCostPaisa: 5000, reason: "Stock in", partyId: null, method: "cash", day: localDate(),
+    }, "Owner");
+    assert.equal(buy.ok, true); if (!buy.ok) return; state = buy.state;
+  }
+
+  const prod = saveProduct(state, {
+    id: "prod-pepsi", name: "Pepsi", description: "", sku: "PEP",
+    categoryId: state.categories[0]!.id, type: "drink", imageId: null,
+    basePricePaisa: 0, costPricePaisa: null,
+    sizes: [
+      { id: "sz250", name: "250ml", pricePaisa: 8000, ingredientId: "stk-pep-250", extraQty: 1 },
+      { id: "sz500", name: "500ml", pricePaisa: 12000, ingredientId: "stk-pep-500", extraQty: 1 },
+    ],
+    flavours: [], halfAndHalf: false, addons: [], modifierGroups: [],
+    trackStock: false, stockQty: 0, minStock: 0, active: true, sort: 1,
+  }, "Owner");
+  assert.equal(prod.ok, true); if (!prod.ok) return; state = prod.state;
+
+  state = {
+    ...state,
+    cart: {
+      ...state.cart,
+      lines: [{ key: "l1", kind: "product", refId: "prod-pepsi", qty: 3, notes: "", config: { sizeName: "500ml" } }],
+      idempotencyKey: "idem-pep-500",
+    },
+  };
+  const sold = checkout(state, {
+    actorId: "owner", actorName: "Owner",
+    tenders: [{ method: "cash", tenderedPaisa: 36000 }],
+  });
+  assert.equal(sold.ok, true, sold.ok ? "" : (sold as any).error); if (!sold.ok) return;
+  state = sold.state;
+  assert.equal(state.ingredients.find((i) => i.id === "stk-pep-500")!.stockQty, 17);
+  assert.equal(state.ingredients.find((i) => i.id === "stk-pep-250")!.stockQty, 20);
+});
+
+test("parent with active variants is archived not deleted", () => {
+  let state = createInstallState();
+  let r = saveIngredient(state, {
+    id: "p1", name: "Cola", unit: "bottle", kind: "direct",
+    stockQty: 0, avgCostPaisa: 0, minQty: 0, active: true,
+  }, "Owner");
+  assert.equal(r.ok, true); if (!r.ok) return; state = r.state;
+  r = saveIngredient(state, {
+    id: "v1", name: "Cola", unit: "bottle", kind: "direct",
+    stockQty: 0, avgCostPaisa: 0, minQty: 0, active: true, parentId: "p1", sizeLabel: "1L",
+  }, "Owner");
+  assert.equal(r.ok, true); if (!r.ok) return; state = r.state;
+
+  const rem = removeIngredient(state, "p1", "Owner");
+  assert.equal(rem.ok, true); if (!rem.ok) return;
+  assert.equal(rem.value.archived, true);
+  assert.equal(rem.state.ingredients.find((i) => i.id === "p1")!.active, false);
+  // Variant still present
+  assert.ok(rem.state.ingredients.some((i) => i.id === "v1"));
+});
+
+test("khata partial payment updates party balance correctly", () => {
+  let state = createInstallState();
+  if (!state.categories.length) {
+    state.categories.push({ id: "cat-f", name: "Food", kind: "food", sort: 1, active: true });
+  }
+  const partyRes = saveParty(state, {
+    name: "Ahmed Traders", kind: "sale", phone: "03001234567",
+    address: "", notes: "", openingPaisa: 0,
+  }, "Owner");
+  assert.equal(partyRes.ok, true, partyRes.ok ? "" : (partyRes as any).error); if (!partyRes.ok) return;
+  state = partyRes.state;
+  const partyId = partyRes.value;
+  const before = partyBalance(state, partyId);
+
+  const prod = saveProduct(state, {
+    id: "prod-plain", name: "Plain Item", description: "", sku: "PL1",
+    categoryId: state.categories[0]!.id, type: "other", imageId: null,
+    basePricePaisa: 10000, costPricePaisa: 4000, sizes: [], flavours: [], halfAndHalf: false,
+    addons: [], modifierGroups: [], trackStock: false, stockQty: 0, minStock: 0, active: true, sort: 1,
+  }, "Owner");
+  assert.equal(prod.ok, true); if (!prod.ok) return; state = prod.state;
+
+  state = {
+    ...state,
+    cart: {
+      ...state.cart,
+      lines: [{ key: "k1", kind: "product", refId: "prod-plain", qty: 1, notes: "", config: {} }],
+      partyId,
+      idempotencyKey: "khata-partial-1",
+    },
+  };
+  const sold = checkout(state, {
+    actorId: "owner", actorName: "Owner",
+    tenders: [{ method: "cash", tenderedPaisa: 4000 }], // pay 40 of 100 → 60 on khata
+  });
+  assert.equal(sold.ok, true, sold.ok ? "" : (sold as any).error); if (!sold.ok) return;
+  state = sold.state;
+  const afterSale = partyBalance(state, partyId);
+  assert.ok(afterSale > before, `expected balance to rise after partial cash credit sale (before=${before}, after=${afterSale})`);
+});
+
+test("recipe product still deducts ingredients when linkedStockId is absent", () => {
+  let state = createInstallState();
+  if (!state.categories.length) {
+    state.categories.push({ id: "cat-f", name: "Food", kind: "food", sort: 1, active: true });
+  }
+  // Ingredient + recipe product
+  let r = saveIngredient(state, {
+    id: "ing-egg", name: "Eggs", unit: "pcs", kind: "ingredient",
+    stockQty: 0, avgCostPaisa: 0, minQty: 0, active: true,
+  }, "Owner");
+  assert.equal(r.ok, true); if (!r.ok) return; state = r.state;
+  const buy = postStock(state, {
+    ingredientId: "ing-egg", type: "purchase", qty: 50, adjustmentIn: true,
+    unitCostPaisa: 2000, reason: "Eggs in", partyId: null, method: "cash", day: localDate(),
+  }, "Owner");
+  assert.equal(buy.ok, true); if (!buy.ok) return; state = buy.state;
+
+  const prod = saveProduct(state, {
+    id: "prod-egg-burger", name: "Egg Burger", description: "", sku: "EB1",
+    categoryId: state.categories[0]!.id, type: "other", imageId: null,
+    basePricePaisa: 25000, costPricePaisa: 8000, sizes: [], flavours: [], halfAndHalf: false,
+    addons: [], modifierGroups: [], trackStock: false, stockQty: 0, minStock: 0, active: true, sort: 1,
+  }, "Owner");
+  assert.equal(prod.ok, true); if (!prod.ok) return; state = prod.state;
+  state.recipes.push({
+    id: "rec-egg", productId: "prod-egg-burger", dealId: null, sizeName: null,
+    lines: [{ ingredientId: "ing-egg", qty: 2 }],
+    active: true, note: "", isAdjustment: false,
+  } as any);
+
+  const beforeQty = state.ingredients.find((i) => i.id === "ing-egg")!.stockQty;
+  state = {
+    ...state,
+    cart: {
+      ...state.cart,
+      lines: [{ key: "r1", kind: "product", refId: "prod-egg-burger", qty: 2, notes: "", config: {} }],
+      idempotencyKey: "recipe-reg-1",
+    },
+  };
+  const sold = checkout(state, {
+    actorId: "owner", actorName: "Owner",
+    tenders: [{ method: "cash", tenderedPaisa: 50000 }],
+  });
+  assert.equal(sold.ok, true, sold.ok ? "" : (sold as any).error); if (!sold.ok) return;
+  assert.equal(sold.state.ingredients.find((i) => i.id === "ing-egg")!.stockQty, beforeQty - 4);
+});
+
+// ─── Inventory integrity gate (requireCompleteRecipes) ───────────────────────
+
+test("checkout rejects product with no recipe when requireCompleteRecipes is on", () => {
+  let state = createSeedState();
+  state.settings.requireCompleteRecipes = true;
+  // Add a product with no recipe and no finished-stock link
+  const added = saveProduct(state, {
+    id: "prod-orphan",
+    name: "Orphan Item",
+    description: "",
+    sku: "ORPH1",
+    categoryId: state.categories[0]!.id,
+    type: "other",
+    imageId: null,
+    basePricePaisa: 10000,
+    costPricePaisa: null,
+    sizes: [],
+    flavours: [],
+    halfAndHalf: false,
+    addons: [],
+    modifierGroups: [],
+    trackStock: false,
+    stockQty: 0,
+    minStock: 0,
+    active: true,
+    sort: 99,
+    trackMode: "recipe",
+  }, "Owner");
+  assert.equal(added.ok, true);
+  if (!added.ok) return;
+  state = added.state;
+  state = {
+    ...state,
+    cart: {
+      ...state.cart,
+      lines: [{ key: "o1", kind: "product", refId: "prod-orphan", qty: 1, notes: "", config: {} }],
+      idempotencyKey: "orphan-1",
+    },
+  };
+  const result = checkout(state, {
+    actorId: "owner",
+    actorName: "Owner",
+    tenders: [{ method: "cash", tenderedPaisa: 10000 }],
+  });
+  assert.equal(result.ok, false);
+  if (result.ok) return;
+  assert.match(result.error, /no recipe/i);
+});
+
+test("checkout allows non-tracked product when trackMode is none", () => {
+  let state = createSeedState();
+  state.settings.requireCompleteRecipes = true;
+  const added = saveProduct(state, {
+    id: "prod-service",
+    name: "Service Fee",
+    description: "",
+    sku: "SVC1",
+    categoryId: state.categories[0]!.id,
+    type: "other",
+    imageId: null,
+    basePricePaisa: 5000,
+    costPricePaisa: null,
+    sizes: [],
+    flavours: [],
+    halfAndHalf: false,
+    addons: [],
+    modifierGroups: [],
+    trackStock: false,
+    stockQty: 0,
+    minStock: 0,
+    active: true,
+    sort: 99,
+    trackMode: "none",
+  }, "Owner");
+  assert.equal(added.ok, true);
+  if (!added.ok) return;
+  state = added.state;
+  state = {
+    ...state,
+    cart: decart(state, "prod-service", 5000),
+  };
+  const result = checkout(state, {
+    actorId: "owner",
+    actorName: "Owner",
+    tenders: [{ method: "cash", tenderedPaisa: 5000 }],
+  });
+  assert.equal(result.ok, true, result.ok ? "" : (result as { error: string }).error);
+});
+
+function decart(state: AppState, refId: string, tendered: number) {
+  return {
+    ...state.cart,
+    lines: [{ key: "x1", kind: "product" as const, refId, qty: 1, notes: "", config: {} }],
+    idempotencyKey: `k-${refId}`,
+  };
+}
+
+test("saveProduct mirrors sizes into independent variants with stable ids", () => {
+  let state = createSeedState();
+  const pizza = state.products.find((p) => p.id === "prod-pizza");
+  assert.ok(pizza);
+  const large = pizza!.sizes.find((s) => s.name === "Large");
+  assert.ok(large);
+  const saved = saveProduct(state, { ...pizza!, sizes: pizza!.sizes.map((s) => ({ ...s })) }, "Owner");
+  assert.equal(saved.ok, true);
+  if (!saved.ok) return;
+  const updated = saved.state.products.find((p) => p.id === "prod-pizza")!;
+  assert.ok(updated.variants && updated.variants.length === pizza!.sizes.length);
+  const largeVar = updated.variants!.find((v) => v.name === "Large");
+  assert.ok(largeVar);
+  assert.equal(largeVar!.id, large!.id);
+  // Change only Large price via sizes — other variant prices stay tied to their size rows
+  const newSizes = updated.sizes.map((s) =>
+    s.name === "Large" ? { ...s, pricePaisa: s.pricePaisa + 1000 } : s,
+  );
+  const saved2 = saveProduct(saved.state, { ...updated, sizes: newSizes }, "Owner");
+  assert.equal(saved2.ok, true);
+  if (!saved2.ok) return;
+  const again = saved2.state.products.find((p) => p.id === "prod-pizza")!;
+  const small = again.variants!.find((v) => v.name === "Small");
+  const large2 = again.variants!.find((v) => v.name === "Large");
+  assert.ok(small && large2);
+  assert.equal(small!.pricePaisa, pizza!.sizes.find((s) => s.name === "Small")!.pricePaisa);
+  assert.equal(large2!.pricePaisa, large!.pricePaisa + 1000);
+});
+
+
+test("park order creates open ticket without stock deduction", () => {
+  let state = createSeedState();
+  const cheese = state.ingredients.find((i) => i.name.toLowerCase().includes("cheese"));
+  assert.ok(cheese);
+  const cheeseBefore = cheese!.stockQty;
+  state = {
+    ...state,
+    cart: {
+      ...state.cart,
+      channel: "dine-in",
+      tableNo: "5",
+      lines: [pizzaLine("Large", ["Tikka"])],
+      idempotencyKey: "park-1",
+    },
+  };
+  const parked = parkOrder(state, { actorId: "owner", actorName: "Owner" });
+  assert.equal(parked.ok, true, parked.ok ? "" : (parked as { error: string }).error);
+  if (!parked.ok) return;
+  state = parked.state;
+  const open = state.orders.filter((o) => o.status === "open");
+  assert.equal(open.length, 1);
+  assert.equal(open[0]!.tableNo, "5");
+  assert.equal(state.ingredients.find((i) => i.id === cheese!.id)!.stockQty, cheeseBefore);
+  assert.equal(state.cart.lines.length, 0);
+});
+
+test("void order lines restores stock and records refund", () => {
+  let state = createSeedState();
+  const cheese = state.ingredients.find((i) => i.name.toLowerCase().includes("cheese"));
+  assert.ok(cheese);
+  const sold = sell(state, pizzaLine("Large", ["Tikka"]));
+  assert.equal(sold.ok, true);
+  if (!sold.ok) return;
+  state = sold.state;
+  const afterSale = state.ingredients.find((i) => i.id === cheese!.id)!.stockQty;
+  const order = state.orders.find((o) => o.status === "completed")!;
+  const line = order.items[0]!;
+  const voided = voidOrderLines(state, {
+    orderId: order.id,
+    lines: [{ lineId: line.id, qty: 1 }],
+    method: "cash",
+    reason: "Customer returned pizza",
+    actor: "Owner",
+    actorRole: "owner",
+  });
+  assert.equal(voided.ok, true, voided.ok ? "" : (voided as { error: string }).error);
+  if (!voided.ok) return;
+  state = voided.state;
+  const afterVoid = state.ingredients.find((i) => i.id === cheese!.id)!.stockQty;
+  assert.ok(afterVoid > afterSale, `stock should restore: before void ${afterSale}, after ${afterVoid}`);
+  const updated = state.orders.find((o) => o.id === order.id)!;
+  assert.equal(updated.items[0]!.voidedQty, 1);
+  assert.ok(updated.refunds.length >= 1);
 });

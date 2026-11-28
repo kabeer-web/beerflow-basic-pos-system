@@ -185,11 +185,22 @@ function CartPanel({
             ))}
           </select>
         </label>
-        {cart.partyId ? (
-          <p className="rounded-lg bg-accent/15 px-2 py-1 text-xs font-semibold text-accent">
-            Credit party selected. Unpaid amount will go on their khata.
-          </p>
-        ) : null}
+        {cart.partyId ? (() => {
+          const previous = partyBalance(state, cart.partyId!);
+          const bill = totals.totalPaisa;
+          // After a full-credit sale the new balance would be previous + bill.
+          // Actual remaining depends on cash/card tendered at checkout; this is the max exposure.
+          const projected = previous + bill;
+          return (
+            <div className="rounded-lg border border-accent/30 bg-accent/10 px-3 py-2 text-xs">
+              <p className="font-semibold text-accent">Khata balance</p>
+              <p className="mt-1 text-muted">Previous outstanding: <span className="font-medium text-fg">{formatPkr(previous)}</span></p>
+              <p className="text-muted">This bill: <span className="font-medium text-fg">{formatPkr(bill)}</span></p>
+              <p className="mt-1 font-semibold">If fully on credit → new balance: {formatPkr(projected)}</p>
+              <p className="mt-1 text-muted">Partial payment at checkout will reduce the new outstanding.</p>
+            </div>
+          );
+        })() : null}
       </div>
       <div className="mt-3 flex-1 space-y-3 overflow-auto px-4">
         {totals.lines.length === 0 ? <p className="text-sm text-muted">Tap a deal or menu item to start the bill.</p> : null}
@@ -226,9 +237,20 @@ function CartPanel({
         {totals.taxPaisa > 0 ? <p className="flex justify-between text-sm"><span>Tax</span><span>{formatPkr(totals.taxPaisa)}</span></p> : null}
         <p className="flex justify-between font-display text-2xl"><span>Total</span><span className="text-accent">{formatPkr(totals.totalPaisa)}</span></p>
         {totals.error ? <p className="text-sm text-primary">{totals.error}</p> : null}
-        <div className="grid grid-cols-2 gap-2">
+        <div className="grid grid-cols-3 gap-2">
           <Button variant="outline" onClick={() => void onSave({ ...cart, lines: [], discountPaisa: 0, notes: "", idempotencyKey: "" })}>Clear</Button>
-          <Button disabled={!!totals.error || totals.lines.length === 0} onClick={onPay}>Take payment</Button>
+          <Button
+            variant="outline"
+            disabled={!!totals.error || totals.lines.length === 0}
+            onClick={() => {
+              void act(async () => {
+                await usePos.getState().parkOrder();
+              }, "Ticket parked (open)");
+            }}
+          >
+            Hold
+          </Button>
+          <Button disabled={!!totals.error || totals.lines.length === 0} onClick={onPay}>Pay</Button>
         </div>
       </div>
     </div>
@@ -440,6 +462,12 @@ function PayDialog({
   const totals = cartTotals(state);
   const [amounts, setAmounts] = useState<Record<PayMethod, string>>({ cash: "", card: "", wallet: "" });
   const [busy, setBusy] = useState(false);
+  const [approval, setApproval] = useState("");
+  // A cashier above the discount limit needs an owner to type their password for this sale.
+  const isCashier = pos.session?.role === "cashier";
+  const maxDiscount = state.settings.cashierMaxDiscountPercent ?? 100;
+  const needsApproval =
+    isCashier && totals.discountPaisa > 0 && totals.discountPaisa * 100 > totals.subtotalPaisa * maxDiscount;
   const methods = state.settings.paymentMethods.filter((method) => method.enabled);
   const entered = methods.map((method) => ({ method: method.id, tenderedPaisa: amounts[method.id].trim() ? rupeesToPaisa(amounts[method.id]) : 0 }));
   const invalid = entered.some((item) => item.tenderedPaisa === null);
@@ -466,13 +494,14 @@ function PayDialog({
     setBusy(true);
     try {
       await act(async () => {
-        const result = await pos.checkout(tenders);
+        const result = await pos.checkout(tenders, needsApproval ? approval : undefined);
         if (!result || result.duplicate) {
           if (result?.duplicate) toast.message("That sale was already saved.");
           return;
         }
         onPaid(result.orderId, result.changePaisa);
         setAmounts({ cash: "", card: "", wallet: "" });
+        setApproval("");
       });
     } finally {
       setBusy(false);
@@ -482,6 +511,19 @@ function PayDialog({
   return (
     <Modal open={open} title="Take payment" onClose={onClose}>
       <p className="font-display text-4xl text-accent">{formatPkr(totals.totalPaisa)}</p>
+      {needsApproval ? (
+        <div className="mt-3 rounded-xl border border-primary/40 bg-primary/10 p-3 text-sm">
+          <p className="font-semibold">Discount is above {maxDiscount}% — owner approval needed</p>
+          <input
+            className={`${controlClass} mt-2`}
+            type="password"
+            autoComplete="off"
+            placeholder="Owner password"
+            value={approval}
+            onChange={(event) => setApproval(event.target.value)}
+          />
+        </div>
+      ) : null}
 
       {party ? (
         <div className="mt-3 rounded-xl border border-accent/40 bg-accent/10 p-3 text-sm">

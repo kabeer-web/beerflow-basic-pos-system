@@ -17,9 +17,9 @@ import {
 import { Toaster, toast } from "sonner";
 import { formatPkr, localDate } from "@/lib/pos/money";
 import { summarize } from "@/lib/pos/logic";
-import { STARTER_LOGINS } from "@/lib/pos/seed";
+import { claimTillInstance } from "@/lib/pos/instance";
 import { useLifecycle } from "@/lib/pos/lifecycle";
-import { usePos } from "@/lib/pos/store";
+import { lastBackupAt, usePos } from "@/lib/pos/store";
 import type { Order } from "@/lib/pos/types";
 import { BeerflowIcon, BeerflowMark, BeerflowWordmark, Button, controlClass } from "@/components/pos/ui";
 import { PosScreen } from "@/components/pos/pos";
@@ -39,7 +39,7 @@ const NAV: { group: string; owner?: boolean; items: { id: Page; label: string; i
   ]},
   { group: "Catalog", owner: true, items: [
     { id: "menu", label: "Menu & deals", icon: UtensilsCrossed },
-    { id: "inventory", label: "Inventory", icon: Boxes },
+    { id: "inventory", label: "Ingredients & Stock", icon: Boxes },
   ]},
   { group: "Books", items: [
     { id: "parties", label: "Parties & ledger", icon: BookOpen },
@@ -61,6 +61,25 @@ export function PosApp() {
   useEffect(() => {
     if (view === "app") void boot();
   }, [view, boot]);
+  const [otherTabOpen, setOtherTabOpen] = useState(false);
+  useEffect(() => {
+    void claimTillInstance().then((granted) => setOtherTabOpen(!granted));
+  }, []);
+  if (otherTabOpen) {
+    return (
+      <main className="grid min-h-screen place-items-center bg-bg px-6 text-center text-fg">
+        <div className="max-w-md">
+          <BeerflowIcon className="mx-auto size-14" />
+          <p className="mt-4 font-display text-3xl tracking-tight">BeerFlow POS is already open</p>
+          <p className="mt-2 text-muted">
+            The till is open in another window or tab on this computer. Two windows can overwrite each other's sales, so only one is allowed.
+            Close the other one, then reload this page.
+          </p>
+          <Button className="mt-5" onClick={() => window.location.reload()}>Reload</Button>
+        </div>
+      </main>
+    );
+  }
   if (view === "install") return <InstallScreen />;
   if (view === "uninstalling") return <UninstallFlow />;
   if (view === "uninstalled") return <UninstalledScreen />;
@@ -81,9 +100,12 @@ export function PosApp() {
 
 function LoginScreen() {
   const login = usePos((store) => store.login);
-  const [role, setRole] = useState<"owner" | "cashier">("owner");
+  const staff = usePos((store) => store.state?.staff ?? []).filter((member) => member.active);
+  const [userId, setUserId] = useState("");
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
+  const [recovering, setRecovering] = useState(false);
+  const selectedId = staff.some((member) => member.id === userId) ? userId : (staff[0]?.id ?? "");
   return (
     <main className="login-shell text-fg">
       <div className="tablecloth" />
@@ -115,7 +137,7 @@ function LoginScreen() {
             event.preventDefault();
             if (busy) return;
             setBusy(true);
-            void login(role, password, role).catch((error: unknown) => {
+            void login(selectedId, password).catch((error: unknown) => {
               toast.error(error instanceof Error ? error.message : "Could not sign in.");
             }).finally(() => setBusy(false));
           }}
@@ -128,17 +150,20 @@ function LoginScreen() {
           <p className="mt-1 text-sm text-muted">Open the till with your owner or cashier password.</p>
           <div className="mt-6 grid gap-4">
             <label className="grid gap-1.5 text-sm">
-              <span className="font-medium text-muted">Account</span>
+              <span className="font-medium text-muted">Who is signing in?</span>
               <select
                 className={controlClass}
-                value={role}
+                value={selectedId}
                 onChange={(event) => {
-                  setRole(event.target.value as "owner" | "cashier");
+                  setUserId(event.target.value);
                   setPassword("");
                 }}
               >
-                <option value="owner">Owner</option>
-                <option value="cashier">Cashier</option>
+                {staff.map((member) => (
+                  <option key={member.id} value={member.id}>
+                    {member.displayName} ({member.role === "owner" ? "Owner" : "Cashier"})
+                  </option>
+                ))}
               </select>
             </label>
             <label className="grid gap-1.5 text-sm">
@@ -156,57 +181,65 @@ function LoginScreen() {
               {busy ? "Opening…" : "Open the till"}
             </Button>
           </div>
-          <div className="mt-5 rounded-xl border border-border/70 bg-surface-2/60 p-3 text-sm">
-            <p className="font-semibold">Starter passwords</p>
-            <p className="mt-1 text-xs text-muted">Only if you did not change them in the wizard.</p>
-            <div className="mt-2 grid gap-2">
-              {STARTER_LOGINS.map((item) => (
-                <button
-                  key={item.username}
-                  type="button"
-                  className="flex min-h-10 items-center justify-between rounded-lg bg-bg/80 px-3 text-left hover:bg-bg"
-                  onClick={() => {
-                    setRole(item.role);
-                    setPassword(item.password);
-                  }}
-                >
-                  <span>{item.role === "owner" ? "Owner" : "Cashier"}</span>
-                  <span className="font-mono text-accent">{item.password}</span>
-                </button>
-              ))}
-            </div>
-          </div>
           <button
             type="button"
             className="mt-4 text-left text-xs text-muted underline-offset-2 hover:text-fg hover:underline"
-            onClick={() => {
-              if (!window.confirm("This clears all till data on this device and opens the setup wizard again. Continue?")) return;
-              void (async () => {
-                try {
-                  const { wipeDatabase } = await import("@/lib/pos/db");
-                  await wipeDatabase();
-                  try {
-                    localStorage.removeItem("beerflow-pos-install");
-                    sessionStorage.clear();
-                  } catch {
-                    /* ignore */
-                  }
-                  window.location.reload();
-                } catch (error) {
-                  toast.error(error instanceof Error ? error.message : "Could not reset.");
-                }
-              })();
-            }}
+            onClick={() => setRecovering(true)}
           >
-            Forgot password? Reset this till…
+            Forgot password? Use your recovery key…
           </button>
           <div className="mt-6 border-t border-border/60 pt-4">
             <BeerflowMark />
           </div>
         </form>
       </div>
+      {recovering ? <RecoveryDialog staff={staff} onClose={() => setRecovering(false)} /> : null}
       <Toaster theme="dark" />
     </main>
+  );
+}
+
+function RecoveryDialog({ staff, onClose }: { staff: { id: string; displayName: string; role: string }[]; onClose: () => void }) {
+  const resetWithRecovery = usePos((store) => store.resetWithRecovery);
+  const [userId, setUserId] = useState(staff.find((member) => member.role === "owner")?.id ?? staff[0]?.id ?? "");
+  const [key, setKey] = useState("");
+  const [next, setNext] = useState("");
+  const [busy, setBusy] = useState(false);
+  return (
+    <div className="fixed inset-0 z-40 grid place-items-center bg-bg/80 p-4">
+      <form
+        className="w-full max-w-md rounded-2xl border border-border bg-surface p-5"
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (busy) return;
+          setBusy(true);
+          void resetWithRecovery(key, userId, next)
+            .then(() => {
+              toast.success("Password changed. Sign in with the new password.");
+              onClose();
+            })
+            .catch((error: unknown) => toast.error(error instanceof Error ? error.message : "Could not reset."))
+            .finally(() => setBusy(false));
+        }}
+      >
+        <h2 className="font-display text-2xl">Reset a password</h2>
+        <p className="mt-1 text-sm text-muted">
+          Enter the recovery key the owner saved in Settings. Your sales, stock and parties are not touched.
+          No key saved? Contact BeerFlow support — do not wipe the till.
+        </p>
+        <div className="mt-4 grid gap-3">
+          <select className={controlClass} value={userId} onChange={(event) => setUserId(event.target.value)}>
+            {staff.map((member) => <option key={member.id} value={member.id}>{member.displayName} ({member.role})</option>)}
+          </select>
+          <input className={controlClass} placeholder="XXXXX-XXXXX-XXXXX-XXXXX" value={key} onChange={(event) => setKey(event.target.value)} autoComplete="off" />
+          <input className={controlClass} type="password" placeholder="New password" value={next} onChange={(event) => setNext(event.target.value)} autoComplete="new-password" />
+        </div>
+        <div className="mt-4 flex gap-2">
+          <Button type="submit" disabled={busy}>{busy ? "Checking…" : "Reset password"}</Button>
+          <Button type="button" variant="ghost" onClick={onClose}>Cancel</Button>
+        </div>
+      </form>
+    </div>
   );
 }
 
@@ -272,6 +305,15 @@ function Shell() {
           <button className="grid size-11 place-items-center rounded-xl border border-border/60 bg-surface md:hidden" aria-label="Open menu" onClick={() => setNavOpen(true)}><Menu className="size-5" /></button>
           <h1 className="font-display text-2xl tracking-tight">{title}</h1>
         </header>
+        {owner && Date.now() - Math.max(lastBackupAt(), Date.parse(state.meta.createdAt) || 0) > 7 * 24 * 60 * 60 * 1000 ? (
+          <button
+            type="button"
+            className="note-box note-warn mx-4 mt-3 block w-[calc(100%-2rem)] text-left"
+            onClick={() => go("settings")}
+          >
+            ⚠️ No backup in the last 7 days. If this computer fails, sales and stock are lost. Tap here to open Settings → Backup.
+          </button>
+        ) : null}
         <div className="px-4 py-4 pb-24 md:pb-6">
           {page === "dashboard" ? <DashboardScreen onOpen={go} /> : null}
           {page === "pos" ? <PosScreen onDone={(orderId, change) => {

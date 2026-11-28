@@ -68,7 +68,7 @@ export function DashboardScreen({ onOpen }: { onOpen: (page: "orders" | "invento
                 <span>
                   <span className="block font-semibold">{order.number}</span>
                   <span className="text-xs text-muted">
-                    {order.status === "cancelled" ? "Cancelled" : order.channel}
+                    {order.status === "cancelled" ? "Cancelled" : order.status === "open" ? "Open" : order.channel}
                     {order.customerName ? ` · ${order.customerName}${order.customerId && isVipCustomer(state, order.customerId) ? " 👑 VIP" : ""}` : ""}
                   </span>
                 </span>
@@ -100,10 +100,14 @@ export function OrdersScreen({ onPrint }: { onPrint: (order: Order) => void }) {
   const pos = usePos();
   const state = pos.state!;
   const [query, setQuery] = useState("");
-  const [status, setStatus] = useState<"all" | "completed" | "cancelled">("all");
+  const [status, setStatus] = useState<"all" | "open" | "completed" | "cancelled">("all");
+  const [voidQty, setVoidQty] = useState<Record<string, string>>({});
+  const [voidReason, setVoidReason] = useState("");
   const [from, setFrom] = useState("");
   const [selected, setSelected] = useState<string | null>(null);
   const [reason, setReason] = useState("");
+  const [approval, setApproval] = useState("");
+  const cashierBlocked = pos.session?.role === "cashier" && pos.state?.settings.cashierCanCancel === false;
   const [pay, setPay] = useState("");
   const [method, setMethod] = useState<PayMethod>("cash");
   const orders = [...state.orders].reverse().filter((order) => {
@@ -120,6 +124,7 @@ export function OrdersScreen({ onPrint }: { onPrint: (order: Order) => void }) {
           <input className={controlClass} placeholder="Search bill, name, phone" value={query} onChange={(event) => setQuery(event.target.value)} />
           <select className={controlClass} value={status} onChange={(event) => setStatus(event.target.value as typeof status)}>
             <option value="all">All statuses</option>
+            <option value="open">Open tickets</option>
             <option value="completed">Completed</option>
             <option value="cancelled">Cancelled</option>
           </select>
@@ -148,7 +153,7 @@ export function OrdersScreen({ onPrint }: { onPrint: (order: Order) => void }) {
                     </span>
                   </td>
                   <td className="p-3">{formatPkr(item.totalPaisa)}</td>
-                  <td className="p-3">{item.status === "cancelled" ? "Cancelled" : orderDue(item) > 0 ? "Balance due" : "Paid"}</td>
+                  <td className="p-3">{item.status === "cancelled" ? "Cancelled" : item.status === "open" ? `Open${item.tableNo ? ` · T${item.tableNo}` : ""}` : orderDue(item) > 0 ? "Balance due" : "Paid"}</td>
                 </tr>
               ))}
             </tbody>
@@ -162,16 +167,66 @@ export function OrdersScreen({ onPrint }: { onPrint: (order: Order) => void }) {
             <h2 className="font-display text-3xl">{order.number}</h2>
             <p className="text-sm text-muted">{formatWhen(order.createdAt, state.settings.dateFormat)} · {order.cashierName}</p>
             <ul className="grid gap-2 text-sm">
-              {order.items.map((item) => (
-                <li key={item.id}>
-                  <span className="flex justify-between gap-2"><span>{item.qty} × {item.name}</span><span>{formatPkr(item.lineTotalPaisa)}</span></span>
-                  {item.detail ? <span className="block text-muted">{item.detail}</span> : null}
-                </li>
-              ))}
+              {order.items.map((item) => {
+                const voided = item.voidedQty ?? 0;
+                const left = item.qty - voided;
+                return (
+                  <li key={item.id} className="rounded-lg bg-surface-2 p-2">
+                    <span className="flex justify-between gap-2"><span>{item.qty} × {item.name}{voided ? ` (voided ${voided})` : ""}</span><span>{formatPkr(item.lineTotalPaisa)}</span></span>
+                    {item.detail ? <span className="block text-muted">{item.detail}</span> : null}
+                    {order.status === "completed" && left > 0 ? (
+                      <div className="mt-1 flex items-center gap-2">
+                        <input
+                          className={`${controlClass} w-20`}
+                          inputMode="numeric"
+                          placeholder={`max ${left}`}
+                          value={voidQty[item.id] ?? ""}
+                          onChange={(e) => setVoidQty((m) => ({ ...m, [item.id]: e.target.value }))}
+                        />
+                        <span className="text-xs text-muted">void qty</span>
+                      </div>
+                    ) : null}
+                  </li>
+                );
+              })}
             </ul>
             <p className="flex justify-between font-semibold"><span>Total</span><span>{formatPkr(order.totalPaisa)}</span></p>
             <p className="flex justify-between text-sm"><span>Paid</span><span>{formatPkr(orderPaid(order))}</span></p>
+            {order.status === "open" ? (
+              <Button onClick={() => void act(() => pos.loadOpenOrder(order.id), "Ticket loaded to cart")}>Edit in POS cart</Button>
+            ) : null}
             <Button variant="outline" onClick={() => onPrint(order)}>Print / preview</Button>
+            {order.status === "completed" || order.status === "open" ? (
+              <div className="grid gap-2 border-t border-border pt-2">
+                <Field label="Void selected lines — reason">
+                  <input className={controlClass} value={voidReason} onChange={(e) => setVoidReason(e.target.value)} placeholder="Wrong size, customer returned item…" />
+                </Field>
+                {cashierBlocked ? (
+                  <Field label="Owner password (void)">
+                    <input className={controlClass} type="password" autoComplete="off" value={approval} onChange={(e) => setApproval(e.target.value)} />
+                  </Field>
+                ) : null}
+                <Button variant="outline" onClick={() => {
+                  const lines = order.items
+                    .map((item) => ({ lineId: item.id, qty: Number(voidQty[item.id] || 0) }))
+                    .filter((l) => l.qty > 0);
+                  if (lines.length === 0) {
+                    window.alert("Enter void quantity on at least one line.");
+                    return;
+                  }
+                  if (voidReason.trim().length < 3) {
+                    window.alert("Write a short reason for the void.");
+                    return;
+                  }
+                  void act(async () => {
+                    await pos.voidLines(order.id, lines, method, voidReason, cashierBlocked ? approval : undefined);
+                    setVoidQty({});
+                    setVoidReason("");
+                    setApproval("");
+                  }, "Lines voided — stock restored");
+                }}>Void selected lines</Button>
+              </div>
+            ) : null}
             {order.status === "completed" && order.onAccountPaisa === 0 && orderDue(order) > 0 ? (
               <div className="grid gap-2">
                 <Field label="Collect balance">
@@ -194,13 +249,19 @@ export function OrdersScreen({ onPrint }: { onPrint: (order: Order) => void }) {
                 <Field label="Cancel reason">
                   <input className={controlClass} value={reason} onChange={(event) => setReason(event.target.value)} placeholder="Wrong order, customer changed mind…" />
                 </Field>
+                {cashierBlocked ? (
+                  <Field label="Owner password (needed to cancel a bill)">
+                    <input className={controlClass} type="password" autoComplete="off" value={approval} onChange={(event) => setApproval(event.target.value)} />
+                  </Field>
+                ) : null}
                 <Button variant="outline" onClick={() => {
                   if (reason.trim().length < 3) {
                     window.alert("Write a short reason before cancelling (e.g. wrong order).");
                     return;
                   }
-                  void act(() => pos.cancel(order.id, reason), "Bill cancelled");
+                  void act(() => pos.cancel(order.id, reason, cashierBlocked ? approval : undefined), "Bill cancelled");
                   setReason("");
+                  setApproval("");
                 }}>Cancel bill</Button>
               </div>
             ) : <p className="text-sm text-primary">Cancelled: {order.cancelReason}</p>}
